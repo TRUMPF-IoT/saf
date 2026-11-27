@@ -662,6 +662,13 @@ ps.Services.AddSecretReferencePolicy(new AnySecretReferencePolicy([
 ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
 ```
 
+> **The allow list does not take a name away from the key it is spelled from.** In this combination,
+> `KeyBoundSecretReferencePolicy` also allows `opcua/conn-1/password` at the key `Opcua:Conn-1:Password`,
+> which the allow list does not list. A writer who adds an `Opcua` section with a `Conn-1` connection
+> and their own host gets that password if a plug-in reads that section. Give allow-listed secrets
+> names under a first segment that no plug-in reads as a configuration section, e.g.
+> `shared/opcua-conn-1/password`.
+
 - A reference the policy refuses **reads as `null`** in the resolved configuration and is logged as a
   warning naming the key and the reference; the store is not read for it. Two cases serve something
   else:
