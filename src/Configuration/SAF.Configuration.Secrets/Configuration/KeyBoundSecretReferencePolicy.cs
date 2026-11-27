@@ -15,7 +15,8 @@ using SAF.Configuration.Secrets.Contracts;
 /// <remarks>
 /// A key that contains <c>/</c> may refer to no secret: <c>a/b</c> and <c>a:b</c> would share one name. Nor may a
 /// key whose lower-cased spelling is a different configuration key, such as one with the Kelvin sign (U+212A),
-/// which lower-cases to <c>k</c>: it would share its name with the key spelled with <c>k</c>.
+/// which lower-cases to <c>k</c>: it would share its name with the key spelled with <c>k</c>. Nor may a key with a
+/// control character: a store may end the name at a NUL and read the secret of the key before it.
 /// </remarks>
 public sealed class KeyBoundSecretReferencePolicy : ISecretReferencePolicy
 {
@@ -30,6 +31,7 @@ public sealed class KeyBoundSecretReferencePolicy : ISecretReferencePolicy
         // Configuration keys compare OrdinalIgnoreCase, names compare after ToLowerInvariant; only a key that
         // lower-cases to itself under the key comparison keeps one key per name.
         return !key.Contains(NameDelimiter, StringComparison.Ordinal)
+            && !key.Any(char.IsControl)
             && string.Equals(key.ToLowerInvariant(), key, StringComparison.OrdinalIgnoreCase)
             && string.Equals(
                 Normalize(key.Replace(ConfigurationPath.KeyDelimiter, NameDelimiter.ToString(), StringComparison.Ordinal)),

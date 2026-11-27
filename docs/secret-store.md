@@ -645,6 +645,7 @@ secret to its keys. SAF has two:
   name. Nor may a key with a character that lower-cases to a letter configuration keys still tell apart
   from it, such as the Kelvin sign `K` (U+212A, lower-cased `k`): `Kiosk` with that sign and `Kiosk`
   with a plain `K` are two keys but would share one name. Letters such as `Ä` or `ß` are not affected.
+  Keys with control characters may refer to no secret either.
 - **`SecretReferenceAllowList`** lists the keys each secret may appear in, for names that do not follow
   the key: a secret shared by several keys, or one in an array whose order may change.
 
@@ -726,6 +727,9 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
 A secret name is a logical key such as `opcua/connection-1/password`. The active `Namespace` is
 prepended to form the physical store key (e.g. `myapp/opcua/connection-1/password`). Names are not
 secret and may be committed to configuration and source control.
+
+A name cannot contain a NUL character: the store throws an `ArgumentException` instead. The Windows
+Credential Manager would end the name at the NUL and read the secret named by the part before it.
 
 The physical store key is **case-insensitive** — `Namespace` and the name are both lower-cased before
 use, once, for every provider alike. This matches the Windows Credential Manager, which treats target

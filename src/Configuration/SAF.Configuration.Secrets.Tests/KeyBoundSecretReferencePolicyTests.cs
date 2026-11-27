@@ -45,6 +45,12 @@ public class KeyBoundSecretReferencePolicyTests
     public void Refuses_AKeyWhoseLowerCaseIsAnotherKey(string key, string name)
         => Assert.False(_policy.Allows(key, Reference(name)));
 
+    [Theory]
+    [InlineData("MyPlugin:Password\0x", "myplugin/password\0x")]
+    [InlineData("MyPlugin:Pass\nword", "myplugin/pass\nword")]
+    public void Refuses_AKeyWithAControlCharacter(string key, string name)
+        => Assert.False(_policy.Allows(key, Reference(name)));
+
     [Fact]
     public void Allows_AKeyWithLettersThatCaseFoldAsKeysDo()
         => Assert.True(_policy.Allows("Gr\u00F6\u00DFe:\u00C4", Reference("gr\u00F6\u00DFe/\u00E4")));
