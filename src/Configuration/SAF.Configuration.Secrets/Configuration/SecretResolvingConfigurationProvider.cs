@@ -126,17 +126,22 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
     // Initial Load() intentionally lets a build-up exception (an unresolved reference, or the store
     // itself throwing) propagate: the host should fail fast rather than start with a missing credential.
-    public override void Load() => Data = BuildData();
+    public override void Load()
+    {
+        var result = BuildData();
+        Data = result.Data;
+        LogRefusals(result.Refusals);
+    }
 
     // Unlike Load(), a failure here must never reach the ChangeToken/file-watcher callback thread that
     // invokes it, or it takes the whole host down over what may be a transient store/reload failure.
     // Keep serving the last-known-good Data instead.
     private void Reload()
     {
-        Dictionary<string, string?> newData;
+        LoadResult result;
         try
         {
-            newData = BuildData();
+            result = BuildData();
         }
         catch (Exception ex)
         {
@@ -153,19 +158,33 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             return;
         }
 
-        var changed = !DataEquals(Data, newData);
-        Data = newData;
+        var changed = !DataEquals(Data, result.Data);
+        Data = result.Data;
+        LogRefusals(result.Refusals);
         if (changed || _isChainedRoot)
         {
             OnReload();
         }
     }
 
-    private Dictionary<string, string?> BuildData()
+    // Logged only once the load succeeded: a failed load serves no null for the refused keys, so a warning
+    // saying they read as null would be wrong.
+    private void LogRefusals(List<KeyValuePair<string, SecretReference>> refusals)
+    {
+        foreach (var (key, reference) in refusals)
+        {
+            _logger.LogWarning(
+                "The secret reference '{Reference}' at '{Key}' is not allowed there by the secret reference policy; it is not resolved, and this configuration serves null for the key.",
+                reference,
+                key);
+        }
+    }
+
+    private LoadResult BuildData()
     {
         var references = new Dictionary<string, SecretReference>(StringComparer.Ordinal);
         var referencedKeys = new List<KeyValuePair<string, string>>();
-        var refusedKeys = new List<string>();
+        var refusals = new List<KeyValuePair<string, SecretReference>>();
         var data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var pair in _inner.AsEnumerable())
@@ -179,11 +198,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             {
                 // Overridden with null, or the consumer would read the literal token.
                 data[pair.Key] = null;
-                _logger.LogWarning(
-                    "The secret reference '{Reference}' at '{Key}' is not allowed there by the secret reference policy; the key reads as null.",
-                    reference,
-                    pair.Key);
-                refusedKeys.Add(pair.Key);
+                refusals.Add(new KeyValuePair<string, SecretReference>(pair.Key, reference));
                 continue;
             }
 
@@ -193,11 +208,11 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
         // Refused keys too: a later source answers before the null set here, so the consumer would read
         // the literal token as its value.
-        ThrowIfShadowed(referencedKeys.Select(pair => pair.Key).Concat(refusedKeys));
+        ThrowIfShadowed(referencedKeys.Select(pair => pair.Key).Concat(refusals.Select(pair => pair.Key)));
 
         if (referencedKeys.Count == 0)
         {
-            return data;
+            return new LoadResult(data, refusals);
         }
 
         // Once per distinct reference, not once per configuration key: the same secret is routinely
@@ -208,7 +223,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             data[pair.Key] = resolved[pair.Value];
         }
 
-        return data;
+        return new LoadResult(data, refusals);
     }
 
     // A reference that the configuration takes from a provider placed after this one cannot be replaced
@@ -533,6 +548,9 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
         return true;
     }
+
+    private sealed record LoadResult(
+        Dictionary<string, string?> Data, List<KeyValuePair<string, SecretReference>> Refusals);
 
     public void Dispose()
     {

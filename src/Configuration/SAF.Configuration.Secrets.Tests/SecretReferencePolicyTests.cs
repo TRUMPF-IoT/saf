@@ -137,6 +137,33 @@ public sealed class SecretReferencePolicyTests : IDisposable
     }
 
     [Fact]
+    public void ARefusal_IsNotLogged_WhenTheLoadFails()
+    {
+        Assert.Throws<InvalidOperationException>(() => new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = Reference })
+            .AddResolvedSecrets(o => o.Namespace = "app", RecordingProviders, Policy(), new CapturingLoggerFactory(_logger))
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Password"] = Reference })
+            .Build());
+
+        Assert.Empty(_logger.Warnings);
+    }
+
+    // The failed reload keeps the previous values, which hold no null for the refused key.
+    [Fact]
+    public void ARefusal_IsNotLogged_WhenTheReloadFails()
+    {
+        var inner = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = "localhost" }).Build();
+        using var config = (ConfigurationRoot)inner.ResolveSecrets(HostServices(new SecretReferenceAllowList([new("Db:Password", "db/missing")])));
+
+        inner["Db:Host"] = Reference;
+        inner["Db:Password"] = "secret://db/missing";
+        inner.Reload();
+
+        var warning = Assert.Single(_logger.Warnings);
+        Assert.StartsWith("Failed to reload", warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void StandaloneResolution_PassesTheLoggerFactoryToTheStore()
     {
         var factory = new CapturingLoggerFactory(_logger);
@@ -409,7 +436,7 @@ public sealed class SecretReferencePolicyTests : IDisposable
         public Task<string?> GetSecretAsync(string name, CancellationToken cancellationToken = default)
         {
             _use.Requests.Add(name);
-            return Task.FromResult<string?>($"value:{name}");
+            return Task.FromResult<string?>(name.EndsWith("/missing", StringComparison.Ordinal) ? null : $"value:{name}");
         }
 
         public Task SetSecretAsync(string name, string value, CancellationToken cancellationToken = default)

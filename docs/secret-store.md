@@ -661,9 +661,19 @@ ps.Services.AddSecretReferencePolicy(new AnySecretReferencePolicy([
 ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
 ```
 
-- A reference the policy refuses **reads as `null`** and is logged as a warning naming the key and the
-  reference; the store is not read for it. Startup does not fail over it, so a writer cannot stop the
-  host this way. The one exception is the standalone `AddResolvedSecrets(...)`: a refused reference from
+- A reference the policy refuses **reads as `null`** in the resolved configuration and is logged as a
+  warning naming the key and the reference; the store is not read for it. Two cases serve something
+  else:
+  - A reload that fails for another reason keeps the previous values, so a reference written in that
+    reload is served as its literal token until a reload succeeds. Its refusal is then not logged
+    either; the failed reload is.
+  - With the standalone `AddResolvedSecrets(...)` chained into a `ConfigurationManager`
+    (`builder.Configuration.AddConfiguration(resolved)`), the `ConfigurationManager` treats `null` as
+    missing and falls back to its own sources. If those load the same file, as the default
+    `appsettings.json` of `Host.CreateApplicationBuilder` does, it serves the token. Remove such sources
+    first, e.g. with `builder.Configuration.Sources.Clear()`, or start from
+    `Host.CreateEmptyApplicationBuilder`.
+- A refused reference does not fail startup, so a writer cannot stop the host this way. The one exception is the standalone `AddResolvedSecrets(...)`: a refused reference from
   a source added after it throws at startup like any other reference from such a source, because that
   source would serve the literal `secret://…` token instead of `null`.
 - The policy is asked on every load and every reload, so a reference written while the host runs is
