@@ -647,7 +647,11 @@ secret to its keys. SAF has two:
   with a plain `K` are two keys but would share one name. Letters such as `Ä` or `ß` are not affected.
   Keys with control characters may refer to no secret either.
 - **`SecretReferenceAllowList`** lists the keys each secret may appear in, for names that do not follow
-  the key: a secret shared by several keys, or one in an array whose order may change.
+  the key: a secret shared by several keys, or one in an array whose order may change. Entries match the
+  full key, array index included, so list a secret under every index it may move to, e.g. both
+  `OpcUaConnections:0:Password` and `OpcUaConnections:1:Password`; after a reorder, an index you did not
+  list reads as `null`. A writer can then swap secrets between those listed indexes, and with them the
+  connection each one is sent to, so list only indexes whose other settings are just as trusted.
 
 `AnySecretReferencePolicy` combines them, allowing what any of them allows:
 
