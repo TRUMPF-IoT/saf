@@ -674,9 +674,16 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
     `appsettings.json` of `Host.CreateApplicationBuilder` does, it serves the token. Remove such sources
     first, e.g. with `builder.Configuration.Sources.Clear()`, or start from
     `Host.CreateEmptyApplicationBuilder`.
-- A refused reference does not fail startup, so a writer cannot stop the host this way. The one exception is the standalone `AddResolvedSecrets(...)`: a refused reference from
-  a source added after it throws at startup like any other reference from such a source, because that
-  source would serve the literal `secret://…` token instead of `null`.
+- A refused reference does not fail startup. The one exception is the standalone
+  `AddResolvedSecrets(...)`: a refused reference from a source added after it throws at startup like any
+  other reference from such a source, because that source would serve the literal `secret://…` token
+  instead of `null`.
+- **A policy does not stop a writer from failing startup.** An *allowed* reference to a secret the
+  store does not hold still throws with `ThrowOnUnresolvedReference` (the default), and with
+  `KeyBoundSecretReferencePolicy` every key may refer to the name spelled from it: a writer who adds
+  `"Junk": { "X": "secret://junk/x" }` stops the next start, and every reload after it fails and keeps
+  the previous values. The policy keeps writers from *reading* secrets, not from breaking the
+  configuration.
 - The policy is asked on every load and every reload, so a reference written while the host runs is
   refused as soon as the configuration reloads. A refusal is logged once: reloads that keep the same
   reference at the same key do not repeat the warning, and it reappears only after the reference was
