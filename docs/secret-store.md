@@ -683,7 +683,11 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
   removed or changed. Control characters in the key and the reference are logged escaped
   (`\u000A`), so a line break written into the configuration cannot start a line of its own in the log.
 - Both policies match keys case-insensitively, as configuration keys match, and names the way the store
-  looks them up (see [Secret names](#secret-names)). Implement `ISecretReferencePolicy` for other rules.
+  looks them up (see [Secret names](#secret-names)). Implement `ISecretReferencePolicy` for other rules,
+  and compare the same way: keys with `StringComparison.OrdinalIgnoreCase`, names after
+  `SecretTargetName.Build(null, name)`. Whoever writes the configuration controls the spelling, so a key
+  can arrive as `myplugin:host` and a name as `DB/PW`; an ordinal comparison would let both past a
+  refusal.
 - A container takes one policy: a second `AddSecretReferencePolicy` throws instead of replacing the
   first and lifting its restrictions. Combine several with `AnySecretReferencePolicy`. An
   `ISecretReferencePolicy` registered by other means as well, such as `AddSingleton` or `Replace`,
