@@ -39,7 +39,9 @@ public sealed class SecretReferencePolicyTests : IDisposable
     [Fact]
     public void RefusedReference_ReadsAsNull_WithoutReadingTheStore()
     {
-        using var config = ResolveWithPolicy(new() { ["Db:Password"] = Reference, ["Db:Host"] = Reference });
+        // Another name than the allowed one: the store is asked once per name, so a shared name would hide a
+        // refused reference being fetched.
+        using var config = ResolveWithPolicy(new() { ["Db:Password"] = Reference, ["Db:Host"] = "secret://db/other" });
 
         Assert.Null(config["Db:Host"]);
         Assert.Contains(new KeyValuePair<string, string?>("Db:Host", null), config.AsEnumerable());
