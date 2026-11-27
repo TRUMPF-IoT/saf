@@ -4,6 +4,7 @@
 
 namespace SAF.Configuration.Secrets.Configuration;
 
+using System.Globalization;
 using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -41,6 +42,8 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
     private readonly ILogger _logger;
     private readonly IDisposable? _innerReloadRegistration;
     private ServiceProvider? _standaloneServices;
+    private readonly Lock _refusalsLock = new();
+    private HashSet<KeyValuePair<string, string>> _loggedRefusals = [];
 
     /// <param name="inner">The configuration whose secret references are resolved.</param>
     /// <param name="shadowingProviders">
@@ -168,16 +171,51 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
     }
 
     // Logged only once the load succeeded: a failed load serves no null for the refused keys, so a warning
-    // saying they read as null would be wrong.
+    // saying they read as null would be wrong. A refusal already logged by the previous load is not logged
+    // again, or every unrelated reload would repeat it.
     private void LogRefusals(List<KeyValuePair<string, SecretReference>> refusals)
     {
-        foreach (var (key, reference) in refusals)
+        var current = refusals
+            .Select(pair => new KeyValuePair<string, string>(pair.Key, pair.Value.ToString()))
+            .ToHashSet();
+
+        lock (_refusalsLock)
         {
-            _logger.LogWarning(
-                "The secret reference '{Reference}' at '{Key}' is not allowed there by the secret reference policy; it is not resolved, and this configuration serves null for the key.",
-                reference,
-                key);
+            foreach (var (key, reference) in current.Where(refusal => !_loggedRefusals.Contains(refusal)))
+            {
+                _logger.LogWarning(
+                    "The secret reference '{Reference}' at '{Key}' is not allowed there by the secret reference policy; it is not resolved, and this configuration serves null for the key.",
+                    EscapeControlCharacters(reference),
+                    EscapeControlCharacters(key));
+            }
+
+            _loggedRefusals = current;
         }
+    }
+
+    // Keys and references come from whoever writes the configuration; a line break in them would start a
+    // line of its own in the log.
+    private static string EscapeControlCharacters(string text)
+    {
+        if (!text.Any(char.IsControl))
+        {
+            return text;
+        }
+
+        var builder = new StringBuilder(text.Length);
+        foreach (var character in text)
+        {
+            if (char.IsControl(character))
+            {
+                builder.Append(CultureInfo.InvariantCulture, $"\\u{(int)character:X4}");
+            }
+            else
+            {
+                builder.Append(character);
+            }
+        }
+
+        return builder.ToString();
     }
 
     private LoadResult BuildData()
@@ -278,7 +316,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
                 _logger.LogWarning(
                     "The environment variable '{Variable}' is not used for the secret reference '{Reference}': with a secret reference policy, only names of ASCII letters, digits and '/' are read from the environment; it is read from the store.",
                     variable,
-                    reference);
+                    EscapeControlCharacters(reference.ToString()));
             }
         }
 
@@ -305,7 +343,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             shared.UnionWith(group.Select(reference => reference.Name));
             _logger.LogWarning(
                 "The secret references {References} share the environment variable '{Variable}', so none of them is read from it; they are read from the store.",
-                string.Join(", ", group.Select(reference => $"'{reference}'")),
+                string.Join(", ", group.Select(reference => $"'{EscapeControlCharacters(reference.ToString())}'")),
                 group.Key);
         }
 
@@ -434,7 +472,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             {
                 _logger.LogDebug(
                     "Secret reference '{Reference}' resolved from environment variable '{Variable}' instead of the store.",
-                    reference,
+                    EscapeControlCharacters(reference.ToString()),
                     variableName);
                 return overrideValue;
             }

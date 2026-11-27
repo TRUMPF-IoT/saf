@@ -677,7 +677,10 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
   a source added after it throws at startup like any other reference from such a source, because that
   source would serve the literal `secret://…` token instead of `null`.
 - The policy is asked on every load and every reload, so a reference written while the host runs is
-  refused as soon as the configuration reloads.
+  refused as soon as the configuration reloads. A refusal is logged once: reloads that keep the same
+  reference at the same key do not repeat the warning, and it reappears only after the reference was
+  removed or changed. Control characters in the key and the reference are logged escaped
+  (`\u000A`), so a line break written into the configuration cannot start a line of its own in the log.
 - Both policies match keys case-insensitively, as configuration keys match, and names the way the store
   looks them up (see [Secret names](#secret-names)). Implement `ISecretReferencePolicy` for other rules.
 - A container takes one policy: a second `AddSecretReferencePolicy` throws instead of replacing the

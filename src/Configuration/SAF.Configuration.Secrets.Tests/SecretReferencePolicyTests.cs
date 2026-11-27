@@ -60,6 +60,42 @@ public sealed class SecretReferencePolicyTests : IDisposable
     }
 
     [Fact]
+    public void RefusedReference_IsLogged_WithControlCharactersEscaped()
+    {
+        using var config = ResolveWithPolicy(new() { ["Db:Host\nwarn: forged"] = "secret://y\r\nwarn: forged" });
+
+        var warning = Assert.Single(_logger.Warnings);
+        Assert.DoesNotContain('\n', warning);
+        Assert.DoesNotContain('\r', warning);
+        Assert.Contains("'Db:Host\\u000Awarn: forged'", warning, StringComparison.Ordinal);
+        Assert.Contains("'secret://y\\u000D\\u000Awarn: forged'", warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RefusedReference_IsLoggedOnce_UntilItChanges()
+    {
+        var inner = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = Reference, ["Db:User"] = Reference, ["Db:Port"] = "1" })
+            .Build();
+        using var config = (ConfigurationRoot)inner.ResolveSecrets(HostServices(Policy()));
+        Assert.Equal(2, _logger.Warnings.Count);
+
+        inner["Db:Port"] = "2";
+        inner.Reload();
+        Assert.Equal(2, _logger.Warnings.Count);
+
+        inner["Db:User"] = "secret://db/user";
+        inner.Reload();
+        Assert.Equal(3, _logger.Warnings.Count);
+
+        inner["Db:User"] = "admin";
+        inner.Reload();
+        inner["Db:User"] = "secret://db/user";
+        inner.Reload();
+        Assert.Equal(4, _logger.Warnings.Count);
+    }
+
+    [Fact]
     public void OnlyRefusedReferences_LeaveTheStoreUnbuilt()
     {
         using var config = ResolveWithPolicy(new() { ["Db:Host"] = Reference });
