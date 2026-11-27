@@ -42,13 +42,18 @@ public static class SecretStoreServiceCollectionExtensions
     /// reference it refuses reads as <see langword="null"/> and is logged, and the store is not read for it.
     /// Without a policy, every reference is resolved.
     /// </summary>
+    /// <remarks>
+    /// Resolution uses exactly one policy: if another <see cref="ISecretReferencePolicy"/> is registered by other
+    /// means, the configuration load throws instead of using either.
+    /// </remarks>
     /// <exception cref="InvalidOperationException">A policy is already registered.</exception>
     public static IServiceCollection AddSecretReferencePolicy(this IServiceCollection services, ISecretReferencePolicy policy)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(policy);
 
-        if (services.Any(descriptor => descriptor.ServiceType == typeof(ISecretReferencePolicy)))
+        // Keyed registrations are skipped: resolution never asks for them.
+        if (services.Any(descriptor => descriptor.ServiceType == typeof(ISecretReferencePolicy) && !descriptor.IsKeyedService))
         {
             throw new InvalidOperationException(
                 $"An {nameof(ISecretReferencePolicy)} is already registered. A second one would replace it and lift "

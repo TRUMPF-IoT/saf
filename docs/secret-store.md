@@ -671,7 +671,9 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
 - Both policies match keys case-insensitively, as configuration keys match, and names the way the store
   looks them up (see [Secret names](#secret-names)). Implement `ISecretReferencePolicy` for other rules.
 - A container takes one policy: a second `AddSecretReferencePolicy` throws instead of replacing the
-  first and lifting its restrictions. Combine several with `AnySecretReferencePolicy`.
+  first and lifting its restrictions. Combine several with `AnySecretReferencePolicy`. An
+  `ISecretReferencePolicy` registered by other means as well, such as `AddSingleton` or `Replace`,
+  makes the configuration load throw instead of using either. Keyed registrations are ignored.
 - With the standalone `AddResolvedSecrets(...)`, pass the policy as its `policy` argument:
   `.AddResolvedSecrets(o => o.Namespace = "myapp", policy: policy)`. Asking it then does not run
   `configureProviders`, which runs only once the store is read. A policy registered inside

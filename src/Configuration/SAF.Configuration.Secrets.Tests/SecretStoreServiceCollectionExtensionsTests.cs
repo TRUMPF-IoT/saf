@@ -93,6 +93,18 @@ public class SecretStoreServiceCollectionExtensionsTests
     }
 
     [Fact]
+    public void AddSecretReferencePolicy_IgnoresAKeyedPolicy()
+    {
+        var policy = new SecretReferenceAllowList([]);
+        var services = new ServiceCollection().AddKeyedSingleton<ISecretReferencePolicy>("audit", new SecretReferenceAllowList([]));
+
+        services.AddSecretReferencePolicy(policy);
+
+        using var provider = services.BuildServiceProvider();
+        Assert.Same(policy, provider.GetService<ISecretReferencePolicy>());
+    }
+
+    [Fact]
     public void AddSecretReferencePolicy_Throws_OnNullArguments()
     {
         Assert.Throws<ArgumentNullException>(

@@ -69,6 +69,17 @@ public sealed class SecretReferencePolicyTests : IDisposable
     }
 
     [Fact]
+    public void APolicyRegisteredBesideAddSecretReferencePolicy_FailsTheLoad()
+    {
+        var hostServices = HostServices(Policy(), configure: services => services.AddSingleton<ISecretReferencePolicy>(new RecordingPolicy()));
+
+        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Host"] = Reference }, hostServices));
+
+        Assert.Contains(nameof(AnySecretReferencePolicy), ex.Message, StringComparison.Ordinal);
+        Assert.Equal(0, _store.ProvidersBuilt);
+    }
+
+    [Fact]
     public void WithoutAPolicy_ResolvesAReferenceInEveryKey()
     {
         using var config = Resolve(new() { ["Db:Host"] = Reference }, HostServices(policy: null));
@@ -350,7 +361,8 @@ public sealed class SecretReferencePolicyTests : IDisposable
             .AddResolvedSecrets(hostServices)
             .Build();
 
-    private ServiceProvider HostServices(ISecretReferencePolicy? policy, bool allowEnvironmentOverride = false)
+    private ServiceProvider HostServices(
+        ISecretReferencePolicy? policy, bool allowEnvironmentOverride = false, Action<IServiceCollection>? configure = null)
     {
         var services = new ServiceCollection()
             .AddLogging()
@@ -365,6 +377,8 @@ public sealed class SecretReferencePolicyTests : IDisposable
         {
             services.AddSecretReferencePolicy(policy);
         }
+
+        configure?.Invoke(services);
 
         var hostServices = services.BuildServiceProvider();
         _hostServices.Add(hostServices);

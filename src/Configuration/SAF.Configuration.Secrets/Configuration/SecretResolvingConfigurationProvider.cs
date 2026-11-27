@@ -76,8 +76,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             _services = new Lazy<IServiceProvider>(hostServices);
             _logger = hostServices.GetRequiredService<ILogger<SecretResolvingConfigurationProvider>>();
             _policy = new Lazy<ISecretReferencePolicy>(
-                () => hostServices.GetService<ISecretReferencePolicy>() ?? new UnrestrictedSecretReferencePolicy(),
-                LazyThreadSafetyMode.PublicationOnly);
+                () => GetSingleRegisteredPolicy(hostServices), LazyThreadSafetyMode.PublicationOnly);
         }
         else
         {
@@ -108,6 +107,21 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         _shadowingProviders = shadowingProviders;
         _isChainedRoot = isChainedRoot;
         _innerReloadRegistration = ChangeToken.OnChange(() => _inner.GetReloadToken(), Reload);
+    }
+
+    // GetService returns the last registration, so a policy registered after AddSecretReferencePolicy - a
+    // plain AddSingleton or a Replace - would silently lift its restrictions.
+    private static ISecretReferencePolicy GetSingleRegisteredPolicy(IServiceProvider services)
+    {
+        var policies = services.GetServices<ISecretReferencePolicy>().ToList();
+        if (policies.Count > 1)
+        {
+            throw new InvalidOperationException(
+                $"{policies.Count} {nameof(ISecretReferencePolicy)} registrations were found, but transparent resolution "
+                + $"uses exactly one. Combine them with {nameof(AnySecretReferencePolicy)} and register that once.");
+        }
+
+        return policies.SingleOrDefault() ?? new UnrestrictedSecretReferencePolicy();
     }
 
     // Initial Load() intentionally lets a build-up exception (an unresolved reference, or the store
