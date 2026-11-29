@@ -759,6 +759,7 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
 | `ReferencePrefix` | `"secret://"` | Marks a configuration value as a secret reference (transparent resolution). |
 | `AllowEnvironmentOverride` | `false` | When resolving a reference, check a derived environment variable before the store. See [Environment overrides](#environment-overrides). |
 | `EnvironmentVariablePrefix` | `"SECRET"` | Prefix of that environment variable. |
+| `EnvironmentOverrideNames` | empty | With a secret reference policy, the only names read from the environment when `AllowEnvironmentOverride` is on. Not used without a policy. See [Environment overrides with a policy](#environment-overrides-with-a-policy). |
 | `ThrowOnUnresolvedReference` | `true` | Throw when a `secret://` reference cannot be resolved, instead of passing it through as `null`. |
 | `ResolveTimeout` | `30s` | Upper bound on resolving all references of one configuration load. Configuration loads synchronously, so without it an unreachable store hangs startup with no diagnostic. `Timeout.InfiniteTimeSpan` waits forever. Enforced by bounding the wait itself, so it also applies to a provider that blocks in a synchronous call and never observes cancellation. |
 
@@ -819,25 +820,79 @@ case-sensitive, note the lower-casing: `secret://Db/Password` reads `SECRET__mya
 > `SECRET__myapp__a_b`. Readable names were preferred over injective ones because an operator types
 > these by hand.
 >
-> When one configuration load refers to two or more names that share a variable, none of them is read
-> from it: each is read from the store, and a warning names the references and the variable. This
-> matters with a [policy](#restricting-references) such as `KeyBoundSecretReferencePolicy`, where whoever
-> writes the configuration picks the names by picking the keys: a writer who adds `Conn_1` next to
-> `Conn-1` gets the store's value for `conn_1`, not the variable set for `conn-1`.
->
-> That check only sees names referenced in the same load. So **when a secret reference policy is
-> registered, only names of ASCII letters, digits and `/` are read from the environment**: only those
-> have a variable to themselves. Every other name, such as `conn-1`, `conn_1` or `ä/pw`, is read from
-> the store, and if its variable is set, a warning names the variable and the reference. Without a
-> policy every name is read from the environment as before, because whoever writes the configuration
-> can refer to any secret anyway. To supply a secret from the environment on a host with a policy,
-> name it with letters, digits and `/` only, e.g. `opcua/conn1/password`.
+> Without a secret reference policy that does not matter: whoever writes the configuration may refer
+> to every secret anyway. With a policy it does, see
+> [Environment overrides with a policy](#environment-overrides-with-a-policy).
 
 Because the override is checked *before* the store, it wins over a correctly provisioned keystore
 entry unconditionally, and the value it supplies never passes through the store's at-rest protection.
 That is what makes enabling it a widening of the trust boundary to everyone who can set the process
 environment, and why it is off by default. When an override is applied the resolver logs it at
 `Debug` with the reference and the variable name (never the value).
+
+### Environment overrides with a policy
+
+With a [secret reference policy](#restricting-references) such as `KeyBoundSecretReferencePolicy`,
+whoever writes the configuration picks the names by picking the keys. A name that shares a variable with
+another one would read the value set for the other: a writer who adds a connection `Conn_1` next to
+`Conn-1` would get `Conn-1`'s password. Which name a variable was set for cannot be told from the
+configuration, since the writer controls it. So the host says it:
+
+**When a secret reference policy is registered, only the names listed in `EnvironmentOverrideNames`
+are read from the environment.** Every other name is read from the store. Without a policy the list is
+not used, and every name is read from the environment as described above.
+
+```csharp
+ps.Services.AddSecretReferencePolicy(new KeyBoundSecretReferencePolicy());
+ps.AddSecretConfigurationResolution(o =>
+{
+    o.Namespace = "myapp";
+    o.AllowEnvironmentOverride = true;
+    o.EnvironmentOverrideNames.Add("opcua/conn-1/password");
+});
+```
+
+- List exact logical names, spelled as in the reference without `secret://`; case does not matter.
+  There are no wildcards: within a prefix such as `opcua/*`, a writer could pick a colliding name again.
+- Listed names that share a variable, such as `opcua/conn-1/password` and `opcua/conn_1/password`, make
+  the configuration load throw an `InvalidOperationException` naming them, because the variable cannot
+  tell which of them it was set for. An empty entry throws as well.
+- A name that is not listed is read from the store. If its variable is set anyway, a warning names the
+  variable and the reference, so a missing entry shows up in the log.
+- Nothing a writer puts into the plugin configuration changes which names come from the environment:
+  a colliding name the writer adds is read from the store, and the listed name still comes from its
+  variable.
+
+**Let the operator maintain the list.** SAF does not bind `SecretStoreOptions` from configuration. For
+whoever sets the variables to list the names as well, without a new build of the host, bind the options
+from the host configuration once:
+
+```csharp
+builder.Services.Configure<SecretStoreOptions>(builder.Configuration.GetSection("SecretStore"));
+```
+
+The operator then sets, next to the variable:
+
+```text
+SecretStore__EnvironmentOverrideNames__0=opcua/conn-1/password
+SECRET__myapp__opcua__conn_1__password=…
+```
+
+A plug-in that adds a secret then needs no change to the host either, as long as its secret is named
+after its key (see [Restricting references](#restricting-references)).
+
+> **Keep the list out of the writers' reach.** Whoever can extend the list can list a name that shares
+> a variable with a listed one and read its value, and whoever can set `AllowEnvironmentOverride` can
+> turn overrides on. Bind the options only from sources the parties the policy guards against cannot
+> change: the process environment, or a host settings file they do not write. If
+> `PluginSettingsFilePath` points at the host's `appsettings.json`, plugin and host configuration are one
+> file, and a writer of the plugin configuration could add a `SecretStore` section to it. Bind from the
+> environment only then:
+>
+> ```csharp
+> builder.Services.Configure<SecretStoreOptions>(
+>     new ConfigurationBuilder().AddEnvironmentVariables().Build().GetSection("SecretStore"));
+> ```
 
 ## Provisioning secrets
 

@@ -140,6 +140,46 @@ public class PluginSystemHostBuilderExtensionsTests
         Assert.Null(context.PluginConfiguration["MyPlugin:Host"]);
     }
 
+    // The way docs/secret-store.md tells hosts to let the operator maintain the list.
+    [Fact]
+    public void EnvironmentOverrideNames_BoundFromHostConfiguration_LetAListedNameComeFromTheEnvironment()
+    {
+        const string variable = "SECRET__saf__bound__pw";
+        Environment.SetEnvironmentVariable(variable, "from-environment");
+        try
+        {
+            var builder = Host.CreateApplicationBuilder();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["SecretStore:EnvironmentOverrideNames:0"] = "bound/pw",
+            });
+            builder.Services.Configure<SecretStoreOptions>(builder.Configuration.GetSection("SecretStore"));
+            var pluginSystemBuilder = builder.AddPluginSystem(_ => { });
+
+            pluginSystemBuilder.AddPluginConfigurationSource(source =>
+                source.Builder.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["MyPlugin:Password"] = "secret://bound/pw",
+                    ["MyPlugin:User"] = "secret://bound/user",
+                }));
+            pluginSystemBuilder.Services.AddSecretReferencePolicy(new SecretReferenceAllowList(
+                [new("MyPlugin:Password", "bound/pw"), new("MyPlugin:User", "bound/user")]));
+            pluginSystemBuilder.AddSecretConfigurationResolution(
+                o => o.AllowEnvironmentOverride = true,
+                providers => providers.AddProvider<FakeSecretProvider>());
+
+            using var host = builder.Build();
+            var context = host.Services.GetRequiredService<IPluginSystemHostContext>();
+
+            Assert.Equal("from-environment", context.PluginConfiguration["MyPlugin:Password"]);
+            Assert.Equal("resolved:saf/bound/user", context.PluginConfiguration["MyPlugin:User"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+        }
+    }
+
     // That resolver would hand the policy-checked one values that are already resolved.
     [Fact]
     public void AddSecretConfigurationResolution_RefusesAPluginSourceThatResolvesSecretsItself()

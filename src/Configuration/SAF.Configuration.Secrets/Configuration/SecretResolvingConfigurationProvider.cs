@@ -40,6 +40,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
     private readonly Lazy<ISecretReader> _reader;
     private readonly Lazy<ISecretReferencePolicy> _policy;
     private readonly ILogger _logger;
+    private readonly HashSet<string> _environmentOverrideNames;
     private readonly IDisposable? _innerReloadRegistration;
     private ServiceProvider? _standaloneServices;
     private readonly Lock _refusalsLock = new();
@@ -106,6 +107,8 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
                 $"'{_options.ResolveTimeout}' cannot be used as {nameof(SecretStoreOptions.ResolveTimeout)}: it " +
                 $"must be positive, or {nameof(Timeout)}.{nameof(Timeout.InfiniteTimeSpan)} to wait indefinitely.");
         }
+
+        _environmentOverrideNames = ReadEnvironmentOverrideNames();
 
         _inner = inner;
         _shadowingProviders = shadowingProviders;
@@ -338,31 +341,27 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             "win over the resolved value. Add that source before the AddResolvedSecrets call.");
     }
 
-    // The variable name folds characters, so different names can share one variable; whoever picks the
-    // keys under a policy such as KeyBoundSecretReferencePolicy picks the names too.
+    // The variable name folds characters, so different names can share one variable, and under a policy such as
+    // KeyBoundSecretReferencePolicy whoever writes the configuration picks the names. No rule based on the names in
+    // the configuration can tell which name a variable was set for, so only the names the host lists are read
+    // from the environment then.
     private HashSet<string> FindNamesNotReadFromEnvironment(IReadOnlyCollection<SecretReference> references)
     {
-        if (!_options.AllowEnvironmentOverride)
+        if (!_options.AllowEnvironmentOverride || _policy.Value is UnrestrictedSecretReferencePolicy)
         {
             return [];
         }
 
-        var excluded = FindSharedOverrideNames(references);
-        if (_policy.Value is UnrestrictedSecretReferencePolicy)
-        {
-            return excluded;
-        }
-
-        // A name of another shape can share its variable with a name nobody refers to in this load, which the
-        // check above cannot see; a policy exists to keep writers away from such secrets.
-        foreach (var reference in references.Where(reference => !HasOwnEnvironmentVariable(reference.Name)))
+        var excluded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var reference in references.Where(
+            reference => !_environmentOverrideNames.Contains(SecretTargetName.Build(ns: null, reference.Name))))
         {
             excluded.Add(reference.Name);
             var variable = BuildEnvironmentVariableName(reference.Name);
             if (Environment.GetEnvironmentVariable(variable) is not null)
             {
                 _logger.LogWarning(
-                    "The environment variable '{Variable}' is not used for the secret reference '{Reference}': with a secret reference policy, only names of ASCII letters, digits and '/' are read from the environment; it is read from the store.",
+                    "The environment variable '{Variable}' is not used for the secret reference '{Reference}': with a secret reference policy, only the names listed in SecretStoreOptions.EnvironmentOverrideNames are read from the environment; it is read from the store.",
                     variable,
                     EscapeControlCharacters(reference.ToString()));
             }
@@ -371,31 +370,39 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         return excluded;
     }
 
-    // Letters and digits stay as they are and only '/' becomes "__", so such a name has a variable to itself.
-    // ASCII only: Windows looks variables up case-insensitively, under which some non-ASCII letters coincide.
-    private static bool HasOwnEnvironmentVariable(string name)
-        => name.All(character => char.IsAsciiLetterOrDigit(character) || character == '/');
-
-    // A shared variable cannot tell which of its names it was set for, so none of them is read from it.
-    private HashSet<string> FindSharedOverrideNames(IEnumerable<SecretReference> references)
+    // Names as the store compares them. Two that share a variable are refused, as the variable cannot tell which
+    // of them it was set for; compared OrdinalIgnoreCase, as Windows looks variables up case-insensitively.
+    private HashSet<string> ReadEnvironmentOverrideNames()
     {
-        var shared = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var group in references.GroupBy(reference => BuildEnvironmentVariableName(reference.Name), StringComparer.Ordinal))
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        if (!_options.AllowEnvironmentOverride)
         {
-            // Names that differ only in case are one secret, not a collision.
-            if (group.Select(reference => SecretTargetName.Build(_options.Namespace, reference.Name)).Distinct(StringComparer.Ordinal).Count() < 2)
-            {
-                continue;
-            }
-
-            shared.UnionWith(group.Select(reference => reference.Name));
-            _logger.LogWarning(
-                "The secret references {References} share the environment variable '{Variable}', so none of them is read from it; they are read from the store.",
-                string.Join(", ", group.Select(reference => $"'{EscapeControlCharacters(reference.ToString())}'")),
-                group.Key);
+            return names;
         }
 
-        return shared;
+        foreach (var name in _options.EnvironmentOverrideNames)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                throw new InvalidOperationException(
+                    $"{nameof(SecretStoreOptions.EnvironmentOverrideNames)} cannot contain an empty secret name.");
+            }
+
+            names.Add(SecretTargetName.Build(ns: null, name));
+        }
+
+        var shared = names
+            .GroupBy(BuildEnvironmentVariableName, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Skip(1).Any());
+        if (shared is not null)
+        {
+            throw new InvalidOperationException(
+                $"The names {string.Join(", ", shared.Select(name => $"'{EscapeControlCharacters(name)}'"))} in " +
+                $"{nameof(SecretStoreOptions.EnvironmentOverrideNames)} share the environment variable '{shared.Key}', " +
+                "so it cannot tell which of them it was set for. List only one of them.");
+        }
+
+        return names;
     }
 
     private Dictionary<string, string?> ResolveAll(

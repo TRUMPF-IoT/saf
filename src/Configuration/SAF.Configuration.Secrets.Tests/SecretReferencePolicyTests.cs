@@ -315,6 +315,7 @@ public sealed class SecretReferencePolicyTests : IDisposable
                     {
                         o.Namespace = "standalone";
                         o.AllowEnvironmentOverride = true;
+                        o.EnvironmentOverrideNames.Add("db/pw");
                     },
                     _ => providersConfigured = true,
                     Policy())
@@ -358,8 +359,9 @@ public sealed class SecretReferencePolicyTests : IDisposable
         Assert.Equal(0, _store.ProvidersBuilt);
     }
 
+    // Without a policy any key may refer to any secret, so a shared variable gives no one more than they have.
     [Fact]
-    public void NamesSharingAnEnvironmentVariable_AreReadFromTheStore_AndLogged()
+    public void WithoutAPolicy_NamesSharingAVariable_AreAllReadFromIt()
     {
         const string variable = "SECRET__app__shared__conn_1__pw";
         Environment.SetEnvironmentVariable(variable, "from-environment");
@@ -369,10 +371,9 @@ public sealed class SecretReferencePolicyTests : IDisposable
                 new() { ["Shared:Conn-1:Pw"] = "secret://shared/conn-1/pw", ["Shared:Conn_1:Pw"] = "secret://shared/conn_1/pw" },
                 HostServices(policy: null, allowEnvironmentOverride: true));
 
-            Assert.Equal("value:app/shared/conn-1/pw", config["Shared:Conn-1:Pw"]);
-            Assert.Equal("value:app/shared/conn_1/pw", config["Shared:Conn_1:Pw"]);
-            var warning = Assert.Single(_logger.Warnings);
-            Assert.Contains($"'{variable}'", warning, StringComparison.Ordinal);
+            Assert.Equal("from-environment", config["Shared:Conn-1:Pw"]);
+            Assert.Equal("from-environment", config["Shared:Conn_1:Pw"]);
+            Assert.Empty(_logger.Warnings);
         }
         finally
         {
@@ -381,7 +382,7 @@ public sealed class SecretReferencePolicyTests : IDisposable
     }
 
     [Fact]
-    public void ANameWithAVariableOfItsOwn_IsReadFromTheEnvironment()
+    public void WithoutAPolicy_ANameIsReadFromTheEnvironment_WhateverItsCase()
     {
         const string variable = "SECRET__app__own__conn_1__pw";
         Environment.SetEnvironmentVariable(variable, "from-environment");
@@ -401,50 +402,17 @@ public sealed class SecretReferencePolicyTests : IDisposable
         }
     }
 
-    // The name the variable was set for is not referenced, so no collision is visible within the load.
-    [Fact]
-    public void WithAPolicy_ANameThatCanShareItsVariable_IsReadFromTheStore_AndLogged()
-    {
-        const string variable = "SECRET__app__gap__conn_1__pw";
-        Environment.SetEnvironmentVariable(variable, "set-for-conn-1");
-        try
-        {
-            using var config = Resolve(
-                new() { ["Gap:Conn_1:Pw"] = "secret://gap/conn_1/pw" },
-                HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true));
-
-            Assert.Equal("value:app/gap/conn_1/pw", config["Gap:Conn_1:Pw"]);
-            var warning = Assert.Single(_logger.Warnings);
-            Assert.Contains($"'{variable}'", warning, StringComparison.Ordinal);
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(variable, null);
-        }
-    }
-
-    [Fact]
-    public void WithAPolicy_ANameThatCanShareItsVariable_IsReadFromTheStore_WithoutAWarning_WhenTheVariableIsUnset()
-    {
-        using var config = Resolve(
-            new() { ["Unset:Conn-1:Pw"] = "secret://unset/conn-1/pw" },
-            HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true));
-
-        Assert.Equal("value:app/unset/conn-1/pw", config["Unset:Conn-1:Pw"]);
-        Assert.Empty(_logger.Warnings);
-    }
-
     [Theory]
-    [InlineData("Plain:Conn1:Pw", "secret://plain/conn1/pw", "SECRET__app__plain__conn1__pw")]
-    [InlineData("Plain:CONN2:Pw", "secret://PLAIN/CONN2/PW", "SECRET__app__plain__conn2__pw")]
-    public void WithAPolicy_ANameOfAsciiLettersDigitsAndSlashes_IsReadFromTheEnvironment(string key, string reference, string variable)
+    [InlineData("listed/conn-1/pw", "Listed:Conn-1:Pw", "secret://listed/conn-1/pw", "SECRET__app__listed__conn_1__pw")]
+    [InlineData("LISTED/Conn-2/PW", "Listed:Conn-2:Pw", "secret://listed/conn-2/pw", "SECRET__app__listed__conn_2__pw")]
+    public void WithAPolicy_AListedName_IsReadFromTheEnvironment(string listed, string key, string reference, string variable)
     {
         Environment.SetEnvironmentVariable(variable, "from-environment");
         try
         {
             using var config = Resolve(
                 new() { [key] = reference },
-                HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true));
+                HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: [listed]));
 
             Assert.Equal("from-environment", config[key]);
             Assert.Empty(_logger.Warnings);
@@ -455,23 +423,103 @@ public sealed class SecretReferencePolicyTests : IDisposable
         }
     }
 
+    // The variable was set for gap/a--b/pw; gap/a/b/pw, which a writer can refer to from Gap:A:B:Pw, maps to it too.
     [Fact]
-    public void WithAPolicy_ANameWithNonAsciiLetters_IsReadFromTheStore()
+    public void WithAPolicy_AnUnlistedNameSharingAListedNamesVariable_IsReadFromTheStore_AndLogged()
     {
-        const string variable = "SECRET__app__wide__\u00E4__pw";
-        Environment.SetEnvironmentVariable(variable, "from-environment");
+        const string variable = "SECRET__app__gap__a__b__pw";
+        Environment.SetEnvironmentVariable(variable, "set-for-a--b");
         try
         {
             using var config = Resolve(
-                new() { ["Wide:\u00C4:Pw"] = "secret://wide/\u00E4/pw" },
-                HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true));
+                new() { ["Gap:A:B:Pw"] = "secret://gap/a/b/pw" },
+                HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: ["gap/a--b/pw"]));
 
-            Assert.Equal("value:app/wide/\u00E4/pw", config["Wide:\u00C4:Pw"]);
+            Assert.Equal("value:app/gap/a/b/pw", config["Gap:A:B:Pw"]);
+            var warning = Assert.Single(_logger.Warnings);
+            Assert.Contains($"'{variable}'", warning, StringComparison.Ordinal);
         }
         finally
         {
             Environment.SetEnvironmentVariable(variable, null);
         }
+    }
+
+    [Fact]
+    public void WithAPolicy_AnUnlistedName_IsReadFromTheStore_WithoutAWarning_WhenItsVariableIsUnset()
+    {
+        using var config = Resolve(
+            new() { ["Unset:Conn-1:Pw"] = "secret://unset/conn-1/pw" },
+            HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true));
+
+        Assert.Equal("value:app/unset/conn-1/pw", config["Unset:Conn-1:Pw"]);
+        Assert.Empty(_logger.Warnings);
+    }
+
+    // A colliding name the writer adds does not take the listed name off the environment.
+    [Fact]
+    public void WithAPolicy_ANameSharingTheVariable_DoesNotSwitchOffAListedName()
+    {
+        const string variable = "SECRET__app__plain__conn1__pw";
+        Environment.SetEnvironmentVariable(variable, "from-environment");
+        try
+        {
+            using var config = Resolve(
+                new() { ["Plain:Conn1:Pw"] = "secret://plain/conn1/pw", ["Plain:Conn1--Pw"] = "secret://plain/conn1--pw" },
+                HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: ["plain/conn1/pw"]));
+
+            Assert.Equal("from-environment", config["Plain:Conn1:Pw"]);
+            Assert.Equal("value:app/plain/conn1--pw", config["Plain:Conn1--Pw"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+        }
+    }
+
+    [Theory]
+    [InlineData("opcua/conn-1/pw", "opcua/conn_1/pw")]
+    [InlineData("a/b", "a--b")]
+    public void ListedNamesSharingAVariable_FailTheLoad(string first, string second)
+    {
+        var hostServices = HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: [first, second]);
+
+        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Host"] = "localhost" }, hostServices));
+
+        Assert.Contains(nameof(SecretStoreOptions.EnvironmentOverrideNames), ex.Message, StringComparison.Ordinal);
+        Assert.Contains($"'{second}'", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ListedNamesDifferingOnlyInCase_AreOneName()
+    {
+        using var config = Resolve(
+            new() { ["Db:Host"] = "localhost" },
+            HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: ["db/pw", "DB/PW"]));
+
+        Assert.Equal("localhost", config["Db:Host"]);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void AnEmptyListedName_FailsTheLoad(string name)
+    {
+        var hostServices = HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: [name]);
+
+        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Host"] = "localhost" }, hostServices));
+
+        Assert.Contains(nameof(SecretStoreOptions.EnvironmentOverrideNames), ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ListedNames_AreNotChecked_WhenOverridesAreOff()
+    {
+        using var config = Resolve(
+            new() { ["Db:Host"] = "localhost" },
+            HostServices(new KeyBoundSecretReferencePolicy(), environmentOverrideNames: ["a/b", "a--b", ""]));
+
+        Assert.Equal("localhost", config["Db:Host"]);
     }
 
     private void RecordingProviders(ISecretStoreBuilder providers)
@@ -492,7 +540,10 @@ public sealed class SecretReferencePolicyTests : IDisposable
             .Build();
 
     private ServiceProvider HostServices(
-        ISecretReferencePolicy? policy, bool allowEnvironmentOverride = false, Action<IServiceCollection>? configure = null)
+        ISecretReferencePolicy? policy,
+        bool allowEnvironmentOverride = false,
+        Action<IServiceCollection>? configure = null,
+        IReadOnlyList<string>? environmentOverrideNames = null)
     {
         var services = new ServiceCollection()
             .AddLogging()
@@ -502,6 +553,10 @@ public sealed class SecretReferencePolicyTests : IDisposable
         {
             o.Namespace = "app";
             o.AllowEnvironmentOverride = allowEnvironmentOverride;
+            foreach (var name in environmentOverrideNames ?? [])
+            {
+                o.EnvironmentOverrideNames.Add(name);
+            }
         }).AddProvider<RecordingProvider>();
         if (policy is not null)
         {

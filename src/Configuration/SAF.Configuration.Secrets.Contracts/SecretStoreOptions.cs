@@ -72,4 +72,18 @@ public sealed class SecretStoreOptions
     /// <c>a-b</c> with <c>a.b</c>). See "Environment overrides" in docs/secret-store.md.
     /// </remarks>
     public string EnvironmentVariablePrefix { get; set; } = "SECRET";
+
+    /// <summary>
+    /// With a registered <see cref="ISecretReferencePolicy"/>, the secret names that are read from the environment
+    /// when <see cref="AllowEnvironmentOverride"/> is enabled; every other name is read from the store. Without a
+    /// policy, every name is read from the environment and this list is not used.
+    /// </summary>
+    /// <remarks>
+    /// The derived variable names are not unique (see <see cref="EnvironmentVariablePrefix"/>), and under a policy
+    /// whoever writes the configuration chooses the names, so the host names the secrets the environment supplies.
+    /// List exact logical names, as a reference spells them without its prefix (e.g. <c>opcua/conn-1/password</c>);
+    /// they compare case-insensitively. Names that share a variable make the configuration load throw. Keep the list
+    /// out of reach of whoever may write the plugin configuration.
+    /// </remarks>
+    public IList<string> EnvironmentOverrideNames { get; } = [];
 }
