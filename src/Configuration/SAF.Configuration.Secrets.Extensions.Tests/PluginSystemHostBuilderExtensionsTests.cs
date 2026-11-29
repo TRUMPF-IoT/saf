@@ -140,6 +140,26 @@ public class PluginSystemHostBuilderExtensionsTests
         Assert.Null(context.PluginConfiguration["MyPlugin:Host"]);
     }
 
+    // That resolver would hand the policy-checked one values that are already resolved.
+    [Fact]
+    public void AddSecretConfigurationResolution_RefusesAPluginSourceThatResolvesSecretsItself()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        var pluginSystemBuilder = builder.AddPluginSystem(_ => { });
+
+        pluginSystemBuilder.AddPluginConfigurationSource(source => source.Builder
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["MyPlugin:Host"] = "secret://db/pw" })
+            .AddResolvedSecrets(configureProviders: providers => providers.AddProvider<FakeSecretProvider>()));
+        pluginSystemBuilder.Services.AddSecretReferencePolicy(new SecretReferenceAllowList([new("MyPlugin:Password", "db/pw")]));
+        pluginSystemBuilder.AddSecretConfigurationResolution(
+            configureProviders: providers => providers.AddProvider<FakeSecretProvider>());
+
+        using var host = builder.Build();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => host.Services.GetRequiredService<IPluginSystemHostContext>());
+        Assert.Contains("already resolves secret references", ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AddSecretConfigurationResolution_ResolvesASourceRegisteredAfterIt()
     {

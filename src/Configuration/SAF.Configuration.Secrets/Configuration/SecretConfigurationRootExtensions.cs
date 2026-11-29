@@ -22,6 +22,10 @@ internal static class SecretConfigurationRootExtensions
     /// against, this chains the root that already exists - so every file is parsed and watched once.
     /// It needs the composed configuration, which only exists once every source has been built.
     /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// <paramref name="inner"/> already resolves secret references, e.g. through <c>AddResolvedSecrets</c> on a
+    /// plugin configuration source.
+    /// </exception>
     public static IConfigurationRoot ResolveSecrets(
         this IConfigurationRoot inner,
         IServiceProvider? hostServices,
@@ -29,6 +33,15 @@ internal static class SecretConfigurationRootExtensions
         Action<ISecretStoreBuilder>? configureProviders = null)
     {
         ArgumentNullException.ThrowIfNull(inner);
+
+        // Its values would arrive here already resolved, so this resolver and its policy would never see them.
+        if (inner.Providers.Any(provider => provider is SecretResolvingConfigurationProvider))
+        {
+            throw new InvalidOperationException(
+                "The plugin configuration already resolves secret references, so the values would reach transparent " +
+                "resolution already resolved and bypass its secret reference policy. Remove the AddResolvedSecrets " +
+                "call from the plugin configuration source: AddSecretConfigurationResolution resolves every source.");
+        }
 
         return new ConfigurationBuilder()
             .Add(new ChainedConfigurationRootSource(new UnwatchedConfigurationRoot(inner), shouldDisposeRoot: true))
