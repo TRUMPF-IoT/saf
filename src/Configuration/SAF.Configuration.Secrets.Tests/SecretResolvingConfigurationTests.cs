@@ -328,32 +328,20 @@ public class SecretResolvingConfigurationTests
             .Services
             .BuildServiceProvider();
 
-    [Fact]
-    public void ReferenceFromASourceAddedAfterTheCall_Throws_InsteadOfHandingOutTheLiteralToken()
+    // The later source answers TryGet first, and a reload can bring a reference into it that a reload cannot
+    // report, so a plain value there is refused as well.
+    [Theory]
+    [InlineData("secret://db/pw")]
+    [InlineData("plain")]
+    public void ASourceAddedAfterTheCall_IsRefused(string value)
     {
-        // The later source answers TryGet first, so its unresolved reference would reach the consumer as
-        // the credential. Failing loudly is the point: a silent secret:// string is fail-open.
         var ex = Assert.Throws<InvalidOperationException>(() => new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = "localhost" })
             .AddResolvedSecrets(o => o.Namespace = "app", providers => providers.AddProvider<FakeReaderProvider>())
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Password"] = "secret://db/pw" })
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Password"] = value })
             .Build());
 
-        Assert.Contains("Db:Password", ex.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void PlainValueFromASourceAddedAfterTheCall_OverridesAnEarlierReference()
-    {
-        // The sources are read at Build() time, so the resolver sees the final composed value: the later
-        // plain override wins and nothing is resolved for that key.
-        var config = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Password"] = "secret://db/pw" })
-            .AddResolvedSecrets(o => o.Namespace = "app", providers => providers.AddProvider<FakeReaderProvider>())
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Password"] = "plain" })
-            .Build();
-
-        Assert.Equal("plain", config["Db:Password"]);
+        Assert.Contains("added after AddResolvedSecrets", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -378,18 +366,18 @@ public class SecretResolvingConfigurationTests
         // .EnsureDefaults(), creating an undisposed PhysicalFileProvider over the base directory - a
         // recursive file watcher nothing owns.
         var marker = new object();
-        var laterSource = new PropertyCapturingSource();
+        var capturingSource = new PropertyCapturingSource();
         var builder = new ConfigurationBuilder();
         builder.Properties["test-marker"] = marker;
 
         builder
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = "localhost" })
+            .Add(capturingSource)
             .AddResolvedSecrets(o => o.Namespace = "app", providers => providers.AddProvider<FakeReaderProvider>())
-            .Add(laterSource)
             .Build();
 
-        // The resolver builds it first, so the first capture is the one that proves the properties came along.
-        Assert.Same(marker, laterSource.CapturedProperties[0]);
+        // Built once by the builder and once by the resolver's inner builder, which must carry the properties too.
+        Assert.Equal(2, capturingSource.CapturedProperties.Count);
+        Assert.All(capturingSource.CapturedProperties, captured => Assert.Same(marker, captured));
     }
 
     [Fact]

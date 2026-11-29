@@ -36,30 +36,34 @@ internal sealed class SecretResolvingConfigurationSource(
 
         if (chainedRoot is not null)
         {
-            // Nothing can shadow the resolver here: it is the last provider of a configuration built for
-            // exactly that purpose.
+            // The resolver is the last provider of a configuration built for exactly that purpose.
             return new SecretResolvingConfigurationProvider(
-                chainedRoot, [], isChainedRoot: true, configure, configureProviders, standalone, hostServices);
+                chainedRoot, isChainedRoot: true, configure, configureProviders, standalone, hostServices);
         }
 
-        var inner = BuildInner(builder);
-        var precedingProviderCount = builder.Sources
-            .TakeWhile(source => !ReferenceEquals(source, this))
-            .Count(source => source is not SecretResolvingConfigurationSource);
-
+        ThrowIfNotLast(builder);
         return new SecretResolvingConfigurationProvider(
-            inner,
-            inner.Providers.Skip(precedingProviderCount).ToList(),
-            isChainedRoot: false,
-            configure,
-            configureProviders,
-            standalone,
-            hostServices);
+            BuildInner(builder), isChainedRoot: false, configure, configureProviders, standalone, hostServices);
     }
 
-    // The sources are read here, at Build() time, and not when this source was added: a source registered
-    // afterwards still has to be resolved, and being later in the chain it would win TryGet - the consumer
-    // would receive the literal secret:// token as its value.
+    // A source after this one answers TryGet first, and a reload can bring a reference into it at any time.
+    // A reload cannot fail the host, so that reference would reach the consumer as its literal secret:// token;
+    // only the last place keeps every reference resolved.
+    private void ThrowIfNotLast(IConfigurationBuilder builder)
+    {
+        var later = builder.Sources.SkipWhile(source => !ReferenceEquals(source, this)).Skip(1).ToList();
+        if (later.Count == 0)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"{string.Join(", ", later.Select(source => source.GetType().Name))} was added after AddResolvedSecrets. " +
+            "A source after it answers before it, so a secret reference in it, also one a reload brings in, would " +
+            "reach the consumer as its literal token. Add every source before the AddResolvedSecrets call.");
+    }
+
+    // The sources are read here, at Build() time, like every other source of the builder.
     private static IConfigurationRoot BuildInner(IConfigurationBuilder builder)
     {
         var innerBuilder = new ConfigurationBuilder();

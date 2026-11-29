@@ -31,7 +31,6 @@ using SAF.Configuration.Secrets.Contracts;
 internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvider, IDisposable
 {
     private readonly IConfiguration _inner;
-    private readonly IReadOnlyList<IConfigurationProvider> _shadowingProviders;
     private readonly bool _isChainedRoot;
     private readonly SecretStoreOptions _options;
     // PublicationOnly: the default mode caches a factory exception, latching a transient failure - a
@@ -49,11 +48,6 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
     private Dictionary<string, string> _resolvedNames = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="inner">The configuration whose secret references are resolved.</param>
-    /// <param name="shadowingProviders">
-    /// The providers of <paramref name="inner"/> that come after this one in the configuration this
-    /// provider is part of. A reference supplied by one of them cannot be overridden here, so it is
-    /// reported instead of being passed through as its literal token.
-    /// </param>
     /// <param name="isChainedRoot">
     /// <see langword="true"/> when <paramref name="inner"/> is chained into the same configuration as this
     /// provider and owned by that chain, <see langword="false"/> when it was built by (and belongs to) the
@@ -66,7 +60,6 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
     /// </param>
     public SecretResolvingConfigurationProvider(
         IConfiguration inner,
-        IReadOnlyList<IConfigurationProvider> shadowingProviders,
         bool isChainedRoot,
         Action<SecretStoreOptions>? configure,
         Action<ISecretStoreBuilder>? configureProviders,
@@ -74,7 +67,6 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         IServiceProvider? hostServices)
     {
         ArgumentNullException.ThrowIfNull(inner);
-        ArgumentNullException.ThrowIfNull(shadowingProviders);
 
         if (hostServices is not null)
         {
@@ -112,7 +104,6 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         _environmentOverrideNames = new Lazy<HashSet<string>>(ReadEnvironmentOverrideNames, LazyThreadSafetyMode.PublicationOnly);
 
         _inner = inner;
-        _shadowingProviders = shadowingProviders;
         _isChainedRoot = isChainedRoot;
         _innerReloadRegistration = ChangeToken.OnChange(() => _inner.GetReloadToken(), Reload);
     }
@@ -277,10 +268,6 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
     private LoadResult Resolve(ReferenceScan scan)
     {
-        // Refused keys too: a later source answers before the null set here, so the consumer would read
-        // the literal token as its value.
-        ThrowIfShadowed(scan.ReferencedKeys.Keys.Concat(scan.Refusals.Select(pair => pair.Key)));
-
         var data = NullsForRefusals(scan);
         if (scan.ReferencedKeys.Count == 0)
         {
@@ -327,32 +314,6 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         }
 
         return data;
-    }
-
-    // A reference that the configuration takes from a provider placed after this one cannot be replaced
-    // here - that provider answers TryGet first, and the consumer would receive the literal secret://
-    // token as its credential. Report it instead: silently handing out an unresolved reference is the
-    // fail-open behaviour this provider exists to prevent.
-    private void ThrowIfShadowed(IEnumerable<string> referencedKeys)
-    {
-        if (_shadowingProviders.Count == 0)
-        {
-            return;
-        }
-
-        var shadowed = referencedKeys
-            .Where(key => _shadowingProviders.Any(provider => provider.TryGet(key, out _)))
-            .ToList();
-
-        if (shadowed.Count == 0)
-        {
-            return;
-        }
-
-        throw new InvalidOperationException(
-            $"The secret reference(s) at {string.Join(", ", shadowed.Select(key => $"'{key}'"))} come from a " +
-            "configuration source that was added after secret resolution, so the unresolved reference would " +
-            "win over the resolved value. Add that source before the AddResolvedSecrets call.");
     }
 
     // The variable name folds characters, so different names can share one variable, and under a policy such as

@@ -595,17 +595,18 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 > exactly once.
 >
 > The standalone `IConfigurationBuilder.AddResolvedSecrets(...)` has no such control over when the root
-> is built. It resolves against the builder's sources as they stand at `Build()` time, which costs a
-> second materialization of those sources, and it cannot override a source added *after* it — those
-> providers answer first. A reference coming from such a source therefore **throws at startup**, naming
-> the configuration keys, rather than passing the literal `secret://…` token to the consumer as its
-> credential. Call `AddResolvedSecrets` last to avoid it.
+> is built. It resolves against the sources added before it, which costs a second materialization of
+> those sources. It cannot override a source added *after* it, because that source answers first, and a
+> reload can bring a reference into such a source at any time. A reload cannot stop the host, so that
+> reference could only reach the consumer as its literal `secret://…` token. **`AddResolvedSecrets`
+> must therefore be the last source of the builder:** a source added after it makes `Build()` throw an
+> `InvalidOperationException` naming that source, whether or not it holds a reference yet.
 >
 > Call it **once per builder**. A second call throws an `InvalidOperationException`: both would resolve
 > the same references, and the later one would override every value of the earlier one, including the
 > `null` of a reference the earlier one's [policy](#restricting-references) refused.
 >
-> That guarantee needs a builder that defers building until `Build()`. `ConfigurationManager` — the
+> The last-source rule needs a builder that defers building until `Build()`. `ConfigurationManager` — the
 > builder behind `Host.CreateApplicationBuilder().Configuration` and
 > `WebApplication.CreateBuilder().Configuration` — instead builds every source as soon as it is added, so
 > the resolver could see neither the later sources nor the fact that they shadow it. `AddResolvedSecrets`
@@ -710,10 +711,7 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
   `appsettings.json` of `Host.CreateApplicationBuilder` does, it serves the token. Remove such sources
   first, e.g. with `builder.Configuration.Sources.Clear()`, or start from
   `Host.CreateEmptyApplicationBuilder`.
-- A refused reference does not fail startup. The one exception is the standalone
-  `AddResolvedSecrets(...)`: a refused reference from a source added after it throws at startup like any
-  other reference from such a source, because that source would serve the literal `secret://…` token
-  instead of `null`.
+- A refused reference does not fail startup.
 - **A policy does not stop a writer from failing startup.** An *allowed* reference to a secret the
   store does not hold still throws with `ThrowOnUnresolvedReference` (the default), and with
   `KeyBoundSecretReferencePolicy` every key may refer to the name spelled from it: a writer who adds

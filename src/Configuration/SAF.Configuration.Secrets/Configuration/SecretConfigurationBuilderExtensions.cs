@@ -20,11 +20,12 @@ public static class SecretConfigurationBuilderExtensions
     /// that are references and leaving all other values untouched.
     /// </summary>
     /// <remarks>
-    /// The sources to resolve are read when the builder is built, not when this method is called, so a
-    /// source registered afterwards is resolved as well. The cost is that those sources are built twice -
-    /// once for the builder, once for the resolver - because a provider can only read the composed
-    /// configuration by composing it itself. Hosts that build the root themselves avoid this; see the
-    /// plugin system integration in SAF.Configuration.Secrets.Extensions.
+    /// Call it last: a source added after it makes <c>Build()</c> throw an <see cref="InvalidOperationException"/>,
+    /// because that source would answer first and a secret reference in it, also one a reload brings in, would
+    /// reach the consumer as its literal token. The sources before it are built twice - once for the builder,
+    /// once for the resolver - because a provider can only read the composed configuration by composing it
+    /// itself. Hosts that build the root themselves avoid this; see the plugin system integration in
+    /// SAF.Configuration.Secrets.Extensions.
     /// </remarks>
     /// <param name="builder">The configuration builder.</param>
     /// <param name="configure">An optional callback to configure <see cref="SecretStoreOptions"/>.</param>

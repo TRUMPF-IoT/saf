@@ -221,13 +221,17 @@ public sealed class SecretReferencePolicyTests : IDisposable
         Assert.False(providersConfigured);
     }
 
+    // db/missing is allowed but not in the store, so the first load fails and serves nothing.
     [Fact]
     public void ARefusal_IsNotLogged_WhenTheLoadFails()
     {
         Assert.Throws<InvalidOperationException>(() => new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = Reference })
-            .AddResolvedSecrets(o => o.Namespace = "app", RecordingProviders, Policy(), new CapturingLoggerFactory(_logger))
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Password"] = Reference })
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = Reference, ["Db:Password"] = "secret://db/missing" })
+            .AddResolvedSecrets(
+                o => o.Namespace = "app",
+                RecordingProviders,
+                new SecretReferenceAllowList([new("Db:Password", "db/missing")]),
+                new CapturingLoggerFactory(_logger))
             .Build());
 
         Assert.Empty(_logger.Warnings);
@@ -406,20 +410,6 @@ public sealed class SecretReferencePolicyTests : IDisposable
             .Build());
 
         Assert.Contains("policy argument", ex.Message, StringComparison.Ordinal);
-    }
-
-    // The later source answers before the null the resolver sets, so the consumer would read the literal
-    // token as its value.
-    [Fact]
-    public void StandaloneResolution_ReportsARefusedReferenceFromALaterSource()
-    {
-        var ex = Assert.Throws<InvalidOperationException>(() => new ConfigurationBuilder()
-            .AddResolvedSecrets(o => o.Namespace = "app", RecordingProviders, Policy())
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = Reference })
-            .Build());
-
-        Assert.Contains("'Db:Host'", ex.Message, StringComparison.Ordinal);
-        Assert.Equal(0, _store.ProvidersBuilt);
     }
 
     // Without a policy any key may refer to any secret, so a shared variable gives no one more than they have.
