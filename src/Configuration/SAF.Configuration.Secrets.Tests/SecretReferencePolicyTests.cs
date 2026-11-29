@@ -6,6 +6,7 @@ namespace SAF.Configuration.Secrets.Tests;
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using SAF.Configuration.Secrets.Configuration;
 using SAF.Configuration.Secrets.Contracts;
@@ -113,6 +114,28 @@ public sealed class SecretReferencePolicyTests : IDisposable
 
         Assert.Contains(nameof(AnySecretReferencePolicy), ex.Message, StringComparison.Ordinal);
         Assert.Equal(0, _store.ProvidersBuilt);
+    }
+
+    [Fact]
+    public void APolicyReplacedAfterAddSecretReferencePolicy_FailsTheLoad()
+    {
+        var hostServices = HostServices(
+            Policy(), configure: services => services.Replace(ServiceDescriptor.Singleton<ISecretReferencePolicy>(new RecordingPolicy())));
+
+        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Host"] = Reference }, hostServices));
+
+        Assert.Contains("replaced or removed", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(0, _store.ProvidersBuilt);
+    }
+
+    [Fact]
+    public void APolicyRemovedAfterAddSecretReferencePolicy_FailsTheLoad()
+    {
+        var hostServices = HostServices(Policy(), configure: services => services.RemoveAll<ISecretReferencePolicy>());
+
+        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Host"] = Reference }, hostServices));
+
+        Assert.Contains("replaced or removed", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

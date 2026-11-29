@@ -117,8 +117,9 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         _innerReloadRegistration = ChangeToken.OnChange(() => _inner.GetReloadToken(), Reload);
     }
 
-    // GetService returns the last registration, so a policy registered after AddSecretReferencePolicy - a
-    // plain AddSingleton or a Replace - would silently lift its restrictions.
+    // GetService returns the last registration, so a policy registered after AddSecretReferencePolicy (a plain
+    // AddSingleton) would silently lift its restrictions; so would a Replace or RemoveAll, which leaves one or
+    // no registration and is only seen against the policy AddSecretReferencePolicy remembered.
     private static ISecretReferencePolicy GetSingleRegisteredPolicy(IServiceProvider services)
     {
         var policies = services.GetServices<ISecretReferencePolicy>().ToList();
@@ -129,7 +130,17 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
                 + $"uses exactly one. Combine them with {nameof(AnySecretReferencePolicy)} and register that once.");
         }
 
-        return policies.SingleOrDefault() ?? new UnrestrictedSecretReferencePolicy();
+        var policy = policies.SingleOrDefault();
+        var registered = services.GetService<RegisteredSecretReferencePolicy>();
+        if (registered is not null && !ReferenceEquals(registered.Policy, policy))
+        {
+            throw new InvalidOperationException(
+                $"The {nameof(ISecretReferencePolicy)} registered with AddSecretReferencePolicy was replaced or removed, "
+                + $"which would lift its restrictions. Combine policies with {nameof(AnySecretReferencePolicy)} and "
+                + "register that once instead.");
+        }
+
+        return policy ?? new UnrestrictedSecretReferencePolicy();
     }
 
     // Initial Load() intentionally lets a build-up exception (an unresolved reference, or the store

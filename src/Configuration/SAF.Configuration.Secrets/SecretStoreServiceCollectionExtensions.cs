@@ -43,8 +43,8 @@ public static class SecretStoreServiceCollectionExtensions
     /// Without a policy, every reference is resolved.
     /// </summary>
     /// <remarks>
-    /// Resolution uses exactly one policy: if another <see cref="ISecretReferencePolicy"/> is registered by other
-    /// means, the configuration load throws instead of using either.
+    /// Resolution uses exactly one policy: if another <see cref="ISecretReferencePolicy"/> is registered beside it,
+    /// or it is replaced or removed later, the configuration load throws instead of resolving without it.
     /// </remarks>
     /// <exception cref="InvalidOperationException">A policy is already registered.</exception>
     public static IServiceCollection AddSecretReferencePolicy(this IServiceCollection services, ISecretReferencePolicy policy)
@@ -61,6 +61,7 @@ public static class SecretStoreServiceCollectionExtensions
         }
 
         services.AddSingleton(policy);
+        services.AddSingleton(new RegisteredSecretReferencePolicy(policy));
         return services;
     }
 

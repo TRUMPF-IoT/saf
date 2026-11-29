@@ -727,9 +727,10 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
   can arrive as `myplugin:host` and a name as `DB/PW`; an ordinal comparison would let both past a
   refusal.
 - A container takes one policy: a second `AddSecretReferencePolicy` throws instead of replacing the
-  first and lifting its restrictions. Combine several with `AnySecretReferencePolicy`. An
-  `ISecretReferencePolicy` registered by other means as well, such as `AddSingleton` or `Replace`,
-  makes the configuration load throw instead of using either. Keyed registrations are ignored.
+  first and lifting its restrictions. Combine several with `AnySecretReferencePolicy`. The
+  configuration load throws as well if another `ISecretReferencePolicy` is registered beside it (e.g.
+  with `AddSingleton`), or if it is replaced (`Replace`) or removed (`RemoveAll`) later. Keyed
+  registrations are ignored.
 - With the standalone `AddResolvedSecrets(...)`, pass the policy as its `policy` argument:
   `.AddResolvedSecrets(o => o.Namespace = "myapp", policy: policy)`. Asking it then does not run
   `configureProviders`, which runs only once the store is read. The standalone overload logs nothing
