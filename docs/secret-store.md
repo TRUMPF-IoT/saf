@@ -731,11 +731,17 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
   makes the configuration load throw instead of using either. Keyed registrations are ignored.
 - With the standalone `AddResolvedSecrets(...)`, pass the policy as its `policy` argument:
   `.AddResolvedSecrets(o => o.Namespace = "myapp", policy: policy)`. Asking it then does not run
-  `configureProviders`, which runs only once the store is read. A policy registered inside
-  `configureProviders` is not used there, and the load throws an `InvalidOperationException` when it
-  finds one. The standalone overload logs nothing unless it gets a `loggerFactory` argument, such as the
-  host's `ILoggerFactory`. Pass one so refusals are logged: `.AddResolvedSecrets(o => o.Namespace =
-  "myapp", policy: policy, loggerFactory: loggerFactory)`. The store uses the same factory.
+  `configureProviders`, which runs only once the store is read. The standalone overload logs nothing
+  unless it gets a `loggerFactory` argument, such as the host's `ILoggerFactory`. Pass one so refusals
+  and failed reloads are logged: `.AddResolvedSecrets(o => o.Namespace = "myapp", policy: policy,
+  loggerFactory: loggerFactory)`. The store uses the same factory.
+- **A policy registered inside `configureProviders` is not used** by the standalone overload. The load
+  throws an `InvalidOperationException` when it finds one, but it can only find it once the store is
+  read, because only then does `configureProviders` run. A load whose references are all refused or all
+  supplied by [environment overrides](#environment-overrides) never reads the store, so it does not
+  notice the misplaced policy and resolves every reference without restriction. If the store is first
+  read on a reload, the exception is logged as a failed reload, which you see only with a
+  `loggerFactory`. Always pass the policy as the `policy` argument.
 
 > **Keep the policy out of the writers' reach.** Build it in code, not from configuration those parties
 > can change, or they extend it. The policy binds a secret to its keys, not to where the plug-in sends
