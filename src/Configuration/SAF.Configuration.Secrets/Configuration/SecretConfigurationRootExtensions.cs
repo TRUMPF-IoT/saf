@@ -24,7 +24,7 @@ internal static class SecretConfigurationRootExtensions
     /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// <paramref name="inner"/> already resolves secret references, e.g. through <c>AddResolvedSecrets</c> on a
-    /// plugin configuration source.
+    /// plugin configuration source, or through a root built that way and chained in with <c>AddConfiguration</c>.
     /// </exception>
     public static IConfigurationRoot ResolveSecrets(
         this IConfigurationRoot inner,
@@ -35,12 +35,13 @@ internal static class SecretConfigurationRootExtensions
         ArgumentNullException.ThrowIfNull(inner);
 
         // Its values would arrive here already resolved, so this resolver and its policy would never see them.
-        if (inner.Providers.Any(provider => provider is SecretResolvingConfigurationProvider))
+        if (ResolvesSecrets(inner, new HashSet<IConfiguration>(ReferenceEqualityComparer.Instance)))
         {
             throw new InvalidOperationException(
                 "The plugin configuration already resolves secret references, so the values would reach transparent " +
                 "resolution already resolved and bypass its secret reference policy. Remove the AddResolvedSecrets " +
-                "call from the plugin configuration source: AddSecretConfigurationResolution resolves every source.");
+                "call, or the root built with it, from the plugin configuration source: " +
+                "AddSecretConfigurationResolution resolves every source.");
         }
 
         return new ConfigurationBuilder()
@@ -48,4 +49,12 @@ internal static class SecretConfigurationRootExtensions
             .Add(new SecretResolvingConfigurationSource(inner, configure, configureProviders, standalone: null, hostServices))
             .Build();
     }
+
+    // Follows roots chained in with AddConfiguration; visited guards against a root that chains itself. A chained
+    // section exposes no root to follow.
+    internal static bool ResolvesSecrets(IConfiguration configuration, HashSet<IConfiguration> visited)
+        => configuration is IConfigurationRoot root
+            && visited.Add(root)
+            && root.Providers.Any(provider => provider is SecretResolvingConfigurationProvider
+                || (provider is ChainedConfigurationProvider chained && ResolvesSecrets(chained.Configuration, visited)));
 }

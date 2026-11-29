@@ -8,6 +8,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Primitives;
 using SAF.Configuration.Secrets.Configuration;
 using SAF.Configuration.Secrets.Contracts;
 using Xunit;
@@ -137,6 +138,31 @@ public sealed class SecretReferencePolicyTests : IDisposable
 
         Assert.Contains("replaced or removed", ex.Message, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AConfigurationThatChainsAResolvedRoot_IsRefused(int depth)
+    {
+        IConfigurationRoot inner = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = Reference })
+            .AddResolvedSecrets(o => o.Namespace = "app", RecordingProviders)
+            .Build();
+        for (var level = 0; level < depth; level++)
+        {
+            inner = new ConfigurationBuilder().AddConfiguration(inner).Build();
+        }
+
+        var ex = Assert.Throws<InvalidOperationException>(() => inner.ResolveSecrets(HostServices(Policy())));
+
+        Assert.Contains("already resolves secret references", ex.Message, StringComparison.Ordinal);
+    }
+
+    // A ConfigurationManager that chains itself overflows in its own reload tokens, so a bare root stands in.
+    [Fact]
+    public void ResolvesSecrets_StopsAtARootThatChainsItself()
+        => Assert.False(SecretConfigurationRootExtensions.ResolvesSecrets(
+            new SelfChainingRoot(), new HashSet<IConfiguration>(ReferenceEqualityComparer.Instance)));
 
     [Fact]
     public void WithoutAPolicy_ResolvesAReferenceInEveryKey()
@@ -660,6 +686,29 @@ public sealed class SecretReferencePolicyTests : IDisposable
         {
             Questions.Add((key, reference.ToString()));
             return true;
+        }
+    }
+
+    private sealed class SelfChainingRoot : IConfigurationRoot
+    {
+        public SelfChainingRoot() => Providers = [new ChainedConfigurationProvider(new ChainedConfigurationSource { Configuration = this })];
+
+        public IEnumerable<IConfigurationProvider> Providers { get; }
+
+        public string? this[string key]
+        {
+            get => null;
+            set => throw new NotSupportedException();
+        }
+
+        public IEnumerable<IConfigurationSection> GetChildren() => [];
+
+        public IChangeToken GetReloadToken() => new CancellationChangeToken(CancellationToken.None);
+
+        public IConfigurationSection GetSection(string key) => throw new NotSupportedException();
+
+        public void Reload()
+        {
         }
     }
 

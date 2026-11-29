@@ -623,9 +623,14 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 >
 > For plug-in configuration, prefer `AddSecretConfigurationResolution` — it resolves against the composed
 > root and has none of these ordering constraints. Do not also call `AddResolvedSecrets` inside an
-> `AddPluginConfigurationSource` callback: its values would reach `AddSecretConfigurationResolution`
-> already resolved, past the secret reference policy, so building the plugin configuration throws an
-> `InvalidOperationException` instead.
+> `AddPluginConfigurationSource` callback, nor chain in a root built with it (`AddConfiguration`): its
+> values would reach `AddSecretConfigurationResolution` already resolved, past the secret reference
+> policy, so building the plugin configuration throws an `InvalidOperationException` instead.
+>
+> That check cannot see everything: a *section* of a resolved root chained in, or secrets the host
+> resolves itself and adds as plain values, reach the plugin configuration unnoticed. The policy checks
+> the references in the plugin configuration and guards them against whoever writes it. Host code that
+> resolves secrets itself bypasses it by design.
 
 > **Enabling resolution does not change unrelated settings.** A value that is not a `secret://`
 > reference is served exactly as the undecorated configuration would serve it, empty strings included: a

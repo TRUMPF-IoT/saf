@@ -200,6 +200,28 @@ public class PluginSystemHostBuilderExtensionsTests
         Assert.Contains("already resolves secret references", ex.Message, StringComparison.Ordinal);
     }
 
+    // The pattern docs/secret-store.md shows for a ConfigurationManager, copied into a plugin source.
+    [Fact]
+    public void AddSecretConfigurationResolution_RefusesAPluginSourceThatChainsAResolvedRoot()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        var pluginSystemBuilder = builder.AddPluginSystem(_ => { });
+        var resolved = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["MyPlugin:Host"] = "secret://db/pw" })
+            .AddResolvedSecrets(configureProviders: providers => providers.AddProvider<FakeSecretProvider>())
+            .Build();
+
+        pluginSystemBuilder.AddPluginConfigurationSource(source => source.Builder.AddConfiguration(resolved));
+        pluginSystemBuilder.Services.AddSecretReferencePolicy(new SecretReferenceAllowList([new("MyPlugin:Password", "db/pw")]));
+        pluginSystemBuilder.AddSecretConfigurationResolution(
+            configureProviders: providers => providers.AddProvider<FakeSecretProvider>());
+
+        using var host = builder.Build();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => host.Services.GetRequiredService<IPluginSystemHostContext>());
+        Assert.Contains("already resolves secret references", ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AddSecretConfigurationResolution_ResolvesASourceRegisteredAfterIt()
     {
