@@ -601,6 +601,10 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 > the configuration keys, rather than passing the literal `secret://…` token to the consumer as its
 > credential. Call `AddResolvedSecrets` last to avoid it.
 >
+> Call it **once per builder**. A second call throws an `InvalidOperationException`: both would resolve
+> the same references, and the later one would override every value of the earlier one, including the
+> `null` of a reference the earlier one's [policy](#restricting-references) refused.
+>
 > That guarantee needs a builder that defers building until `Build()`. `ConfigurationManager` — the
 > builder behind `Host.CreateApplicationBuilder().Configuration` and
 > `WebApplication.CreateBuilder().Configuration` — instead builds every source as soon as it is added, so

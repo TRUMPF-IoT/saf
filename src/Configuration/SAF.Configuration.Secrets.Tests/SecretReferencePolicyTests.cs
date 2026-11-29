@@ -220,6 +220,21 @@ public sealed class SecretReferencePolicyTests : IDisposable
         Assert.Same(factory, probe.Factory);
     }
 
+    // Both would read the same references, and the later one without a policy would resolve what the
+    // earlier one refused.
+    [Fact]
+    public void StandaloneResolution_RefusesASecondCall_ThatWouldLiftThePolicy()
+    {
+        var builder = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = Reference })
+            .AddResolvedSecrets(o => o.Namespace = "app", RecordingProviders, Policy());
+
+        Assert.Throws<InvalidOperationException>(() => builder.AddResolvedSecrets(o => o.Namespace = "app", RecordingProviders));
+
+        using var config = (ConfigurationRoot)builder.Build();
+        Assert.Null(config["Db:Host"]);
+    }
+
     [Fact]
     public void StandaloneResolution_DoesNotRunConfigureProviders_ForRefusedReferences()
     {

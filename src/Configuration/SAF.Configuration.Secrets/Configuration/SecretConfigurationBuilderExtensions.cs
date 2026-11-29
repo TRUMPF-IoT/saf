@@ -42,6 +42,7 @@ public static class SecretConfigurationBuilderExtensions
     /// without it, nothing is logged.
     /// </param>
     /// <returns>The same <see cref="IConfigurationBuilder"/> instance for chaining.</returns>
+    /// <exception cref="InvalidOperationException"><c>AddResolvedSecrets</c> was already called on the builder.</exception>
     public static IConfigurationBuilder AddResolvedSecrets(
         this IConfigurationBuilder builder,
         Action<SecretStoreOptions>? configure = null,
@@ -51,6 +52,7 @@ public static class SecretConfigurationBuilderExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ThrowIfBuiltEagerly(builder);
+        ThrowIfAlreadyResolving(builder);
 
         builder.Add(new SecretResolvingConfigurationSource(
             configure, configureProviders, new StandaloneResolution(policy, loggerFactory), hostServices: null));
@@ -70,9 +72,26 @@ public static class SecretConfigurationBuilderExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ThrowIfBuiltEagerly(builder);
+        ThrowIfAlreadyResolving(builder);
 
         builder.Add(new SecretResolvingConfigurationSource(configure, configureProviders, standalone: null, hostServices));
         return builder;
+    }
+
+    // Each resolving source reads the same references and the later one overrides every value of the earlier,
+    // so the earlier one never takes effect - nor does its policy: a later call without one would resolve the
+    // references the earlier one refused.
+    private static void ThrowIfAlreadyResolving(IConfigurationBuilder builder)
+    {
+        if (!builder.Sources.Any(source => source is SecretResolvingConfigurationSource))
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"{nameof(AddResolvedSecrets)} was already called on this builder. A second call would resolve the " +
+            "same references again and override every value of the first, including the null of a reference " +
+            "the first one's policy refused. Call it once.");
     }
 
     // A builder that is its own configuration root - ConfigurationManager, behind

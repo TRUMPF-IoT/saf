@@ -73,8 +73,8 @@ internal sealed class SecretResolvingConfigurationSource(
             innerBuilder.Properties[property.Key] = property.Value;
         }
 
-        // Every resolving source is skipped, not just this one: two AddResolvedSecrets calls on one
-        // builder would otherwise build each other recursively.
+        // AddResolvedSecrets admits one resolving source per builder; skipping by type keeps this one from
+        // building itself.
         foreach (var source in builder.Sources.Where(source => source is not SecretResolvingConfigurationSource))
         {
             innerBuilder.Add(source);

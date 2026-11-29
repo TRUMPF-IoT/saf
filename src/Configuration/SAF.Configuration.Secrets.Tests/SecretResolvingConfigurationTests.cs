@@ -357,15 +357,17 @@ public class SecretResolvingConfigurationTests
     }
 
     [Fact]
-    public void TwoResolvingSources_DoNotBuildEachOther()
+    public void ASecondResolvingSource_IsRefused()
     {
-        var config = new ConfigurationBuilder()
+        var builder = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Password"] = "secret://db/pw" })
-            .AddResolvedSecrets(o => o.Namespace = "app", providers => providers.AddProvider<FakeReaderProvider>())
-            .AddResolvedSecrets(o => o.Namespace = "app", providers => providers.AddProvider<FakeReaderProvider>())
-            .Build();
+            .AddResolvedSecrets(o => o.Namespace = "app", providers => providers.AddProvider<FakeReaderProvider>());
 
-        Assert.Equal("resolved-pw", config["Db:Password"]);
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => builder.AddResolvedSecrets(o => o.Namespace = "app", providers => providers.AddProvider<FakeReaderProvider>()));
+
+        Assert.Contains(nameof(SecretConfigurationBuilderExtensions.AddResolvedSecrets), ex.Message, StringComparison.Ordinal);
+        Assert.Equal("resolved-pw", builder.Build()["Db:Password"]);
     }
 
     [Fact]
