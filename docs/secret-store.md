@@ -646,7 +646,8 @@ runs while the host is up. When resolving the references of a reload fails — t
 unreachable, or an allowed reference names a secret the store does not hold — the reload is still
 applied, and a warning with the exception is logged:
 
-- A key that still refers to the **same secret** as before keeps its previously resolved value.
+- A key that still refers to the **same secret** as before keeps its previously resolved value. Names
+  compare as the store compares them, so `secret://DB/PW` is the same secret as `secret://db/pw`.
 - A **new or changed** reference reads as `null`, not as its literal `secret://…` token.
 - A reference the [policy](#restricting-references) refuses reads as `null`, as on every load.
 - A key that **no longer holds a reference** serves its new value.

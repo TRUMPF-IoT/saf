@@ -216,6 +216,20 @@ public sealed class SecretReferencePolicyTests : IDisposable
     }
 
     [Fact]
+    public void FailedReload_KeepsTheValueOfAKeyWhoseReferenceOnlyChangedCase()
+    {
+        var (inner, config) = ResolveForReload(new() { ["Db:Password"] = Reference });
+        using (config)
+        {
+            inner["Db:Password"] = "secret://DB/PW";
+            inner["Db:User"] = "secret://db/missing";
+            inner.Reload();
+
+            Assert.Equal("value:app/db/pw", config["Db:Password"]);
+        }
+    }
+
+    [Fact]
     public void FailedReload_ServesNull_ForANewOrChangedReference()
     {
         var (inner, config) = ResolveForReload(new() { ["Db:Password"] = Reference });

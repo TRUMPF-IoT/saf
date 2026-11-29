@@ -286,15 +286,17 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         return new LoadResult(data, scan.ReferencedKeys, scan.Refusals);
     }
 
-    // Only a key that still refers to the secret it was resolved from keeps that value; any other reference
-    // reads as null rather than as its literal token. A key that no longer holds a reference serves its new value.
+    // Only a key that still refers to the secret it was resolved from keeps that value - compared as the store
+    // compares names, so a change of case keeps it too; any other reference reads as null rather than as its
+    // literal token. A key that no longer holds a reference serves its new value.
     private LoadResult KeepPreviousValues(ReferenceScan scan)
     {
         var data = NullsForRefusals(scan);
         foreach (var (key, name) in scan.ReferencedKeys)
         {
             data[key] = _resolvedNames.TryGetValue(key, out var previousName)
-                && string.Equals(previousName, name, StringComparison.Ordinal)
+                && string.Equals(
+                    SecretTargetName.Build(ns: null, previousName), SecretTargetName.Build(ns: null, name), StringComparison.Ordinal)
                 && Data.TryGetValue(key, out var previousValue)
                     ? previousValue
                     : null;
