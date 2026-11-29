@@ -184,19 +184,71 @@ public sealed class SecretReferencePolicyTests : IDisposable
         Assert.Empty(_logger.Warnings);
     }
 
-    // The failed reload keeps the previous values, which hold no null for the refused key.
+    // db/missing is allowed but not in the store, so resolving the reload fails.
     [Fact]
-    public void ARefusal_IsNotLogged_WhenTheReloadFails()
+    public void FailedReload_ServesNullForARefusedReference_AndLogsIt()
     {
-        var inner = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["Db:Host"] = "localhost" }).Build();
-        using var config = (ConfigurationRoot)inner.ResolveSecrets(HostServices(new SecretReferenceAllowList([new("Db:Password", "db/missing")])));
+        var (inner, config) = ResolveForReload(new() { ["Db:Host"] = "localhost" });
+        using (config)
+        {
+            inner["Db:Host"] = Reference;
+            inner["Db:User"] = "secret://db/missing";
+            inner.Reload();
 
-        inner["Db:Host"] = Reference;
-        inner["Db:Password"] = "secret://db/missing";
-        inner.Reload();
+            Assert.Null(config["Db:Host"]);
+            Assert.Equal(2, _logger.Warnings.Count);
+            Assert.StartsWith("Failed to resolve", _logger.Warnings[0], StringComparison.Ordinal);
+            Assert.Contains("'Db:Host'", _logger.Warnings[1], StringComparison.Ordinal);
+        }
+    }
 
-        var warning = Assert.Single(_logger.Warnings);
-        Assert.StartsWith("Failed to reload", warning, StringComparison.Ordinal);
+    [Fact]
+    public void FailedReload_KeepsTheValueOfAKeyThatStillRefersToTheSameSecret()
+    {
+        var (inner, config) = ResolveForReload(new() { ["Db:Password"] = Reference });
+        using (config)
+        {
+            inner["Db:User"] = "secret://db/missing";
+            inner.Reload();
+
+            Assert.Equal("value:app/db/pw", config["Db:Password"]);
+        }
+    }
+
+    [Fact]
+    public void FailedReload_ServesNull_ForANewOrChangedReference()
+    {
+        var (inner, config) = ResolveForReload(new() { ["Db:Password"] = Reference });
+        using (config)
+        {
+            inner["Db:Password"] = "secret://db/other";
+            inner["Db:User"] = "secret://db/missing";
+            inner.Reload();
+
+            Assert.Null(config["Db:Password"]);
+            Assert.Null(config["Db:User"]);
+        }
+    }
+
+    [Fact]
+    public void FailedReload_ServesTheNewValue_OfAKeyThatNoLongerRefersToASecret()
+    {
+        var (inner, config) = ResolveForReload(new() { ["Db:Password"] = Reference });
+        using (config)
+        {
+            inner["Db:Password"] = "plain";
+            inner["Db:User"] = "secret://db/missing";
+            inner.Reload();
+
+            Assert.Equal("plain", config["Db:Password"]);
+        }
+    }
+
+    private (IConfigurationRoot Inner, ConfigurationRoot Config) ResolveForReload(Dictionary<string, string?> values)
+    {
+        var inner = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var policy = new SecretReferenceAllowList([new("Db:Password", "db/pw"), new("Db:Password", "db/other"), new("Db:User", "db/missing")]);
+        return (inner, (ConfigurationRoot)inner.ResolveSecrets(HostServices(policy)));
     }
 
     [Fact]

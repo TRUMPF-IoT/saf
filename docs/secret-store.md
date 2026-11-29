@@ -184,8 +184,8 @@ Two independent axes control which provider is used:
 > Only a *failed selection* is retried: if no provider was available on the first attempt, the next call
 > selects again, so a provider whose availability is a runtime fact (a remote vault) can recover without
 > a restart. Configuration resolution treats obtaining the store the same way: when that fails during a
-> reload, the previously resolved values are kept and the next reload tries again, instead of latching
-> the failure for the process lifetime.
+> reload, the reload is applied as described under [failed reloads](#failed-reloads) and the next reload
+> tries again, instead of latching the failure for the process lifetime.
 
 ### Default registration
 
@@ -639,6 +639,21 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 > `ISecretStore` and `SecretStoreOptions` registered on it directly — there is no separate bootstrap
 > phase, and no action is required to make that happen.
 
+### Failed reloads
+
+The first load fails the host when a reference cannot be resolved. A **reload** cannot do that: it
+runs while the host is up. When resolving the references of a reload fails — the store is
+unreachable, or an allowed reference names a secret the store does not hold — the reload is still
+applied, and a warning with the exception is logged:
+
+- A key that still refers to the **same secret** as before keeps its previously resolved value.
+- A **new or changed** reference reads as `null`, not as its literal `secret://…` token.
+- A reference the [policy](#restricting-references) refuses reads as `null`, as on every load.
+- A key that **no longer holds a reference** serves its new value.
+
+The next reload tries again. Only when the reload fails before any reference is known, for example
+because the policy throws, are all previously resolved values kept unchanged.
+
 ### Restricting references
 
 By default every key may refer to every secret. When parties that must not read the secrets can write
@@ -681,17 +696,14 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
 > `shared/opcua-conn-1/password`.
 
 - A reference the policy refuses **reads as `null`** in the resolved configuration and is logged as a
-  warning naming the key and the reference; the store is not read for it. Two cases serve something
-  else:
-  - A reload that fails for another reason keeps the previous values, so a reference written in that
-    reload is served as its literal token until a reload succeeds. Its refusal is then not logged
-    either; the failed reload is.
-  - With the standalone `AddResolvedSecrets(...)` chained into a `ConfigurationManager`
-    (`builder.Configuration.AddConfiguration(resolved)`), the `ConfigurationManager` treats `null` as
-    missing and falls back to its own sources. If those load the same file, as the default
-    `appsettings.json` of `Host.CreateApplicationBuilder` does, it serves the token. Remove such sources
-    first, e.g. with `builder.Configuration.Sources.Clear()`, or start from
-    `Host.CreateEmptyApplicationBuilder`.
+  warning naming the key and the reference; the store is not read for it. This also holds for a reload
+  whose resolution fails for another reason (see [failed reloads](#failed-reloads)). One case serves
+  something else: with the standalone `AddResolvedSecrets(...)` chained into a `ConfigurationManager`
+  (`builder.Configuration.AddConfiguration(resolved)`), the `ConfigurationManager` treats `null` as
+  missing and falls back to its own sources. If those load the same file, as the default
+  `appsettings.json` of `Host.CreateApplicationBuilder` does, it serves the token. Remove such sources
+  first, e.g. with `builder.Configuration.Sources.Clear()`, or start from
+  `Host.CreateEmptyApplicationBuilder`.
 - A refused reference does not fail startup. The one exception is the standalone
   `AddResolvedSecrets(...)`: a refused reference from a source added after it throws at startup like any
   other reference from such a source, because that source would serve the literal `secret://…` token
@@ -699,8 +711,8 @@ ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
 - **A policy does not stop a writer from failing startup.** An *allowed* reference to a secret the
   store does not hold still throws with `ThrowOnUnresolvedReference` (the default), and with
   `KeyBoundSecretReferencePolicy` every key may refer to the name spelled from it: a writer who adds
-  `"Junk": { "X": "secret://junk/x" }` stops the next start, and every reload after it fails and keeps
-  the previous values. The policy keeps writers from *reading* secrets, not from breaking the
+  `"Junk": { "X": "secret://junk/x" }` stops the next start, and every reload after it fails to resolve
+  (see [failed reloads](#failed-reloads)). The policy keeps writers from *reading* secrets, not from breaking the
   configuration.
 - The policy is asked on every load and every reload, so a reference written while the host runs is
   refused as soon as the configuration reloads. A refusal is logged once: reloads that keep the same
