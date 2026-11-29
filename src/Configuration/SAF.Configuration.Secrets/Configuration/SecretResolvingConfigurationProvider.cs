@@ -40,7 +40,8 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
     private readonly Lazy<ISecretReader> _reader;
     private readonly Lazy<ISecretReferencePolicy> _policy;
     private readonly ILogger _logger;
-    private readonly HashSet<string> _environmentOverrideNames;
+    // Read only once a restrictive policy is known: without one the list is not used, so it is not checked either.
+    private readonly Lazy<HashSet<string>> _environmentOverrideNames;
     private readonly IDisposable? _innerReloadRegistration;
     private ServiceProvider? _standaloneServices;
     private readonly Lock _refusalsLock = new();
@@ -108,7 +109,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
                 $"must be positive, or {nameof(Timeout)}.{nameof(Timeout.InfiniteTimeSpan)} to wait indefinitely.");
         }
 
-        _environmentOverrideNames = ReadEnvironmentOverrideNames();
+        _environmentOverrideNames = new Lazy<HashSet<string>>(ReadEnvironmentOverrideNames, LazyThreadSafetyMode.PublicationOnly);
 
         _inner = inner;
         _shadowingProviders = shadowingProviders;
@@ -356,7 +357,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
         var excluded = new HashSet<string>(StringComparer.Ordinal);
         foreach (var reference in references.Where(
-            reference => !_environmentOverrideNames.Contains(SecretTargetName.Build(ns: null, reference.Name))))
+            reference => !_environmentOverrideNames.Value.Contains(SecretTargetName.Build(ns: null, reference.Name))))
         {
             excluded.Add(reference.Name);
             var variable = BuildEnvironmentVariableName(reference.Name);
@@ -377,11 +378,6 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
     private HashSet<string> ReadEnvironmentOverrideNames()
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
-        if (!_options.AllowEnvironmentOverride)
-        {
-            return names;
-        }
-
         foreach (var name in _options.EnvironmentOverrideNames)
         {
             if (string.IsNullOrWhiteSpace(name))

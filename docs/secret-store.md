@@ -857,7 +857,8 @@ ps.AddSecretConfigurationResolution(o =>
   There are no wildcards: within a prefix such as `opcua/*`, a writer could pick a colliding name again.
 - Listed names that share a variable, such as `opcua/conn-1/password` and `opcua/conn_1/password`, make
   the configuration load throw an `InvalidOperationException` naming them, because the variable cannot
-  tell which of them it was set for. An empty entry throws as well.
+  tell which of them it was set for. An empty entry throws as well. The list is checked by the first
+  load that resolves a reference under the policy; without a policy it is neither used nor checked.
 - A name that is not listed is read from the store. If its variable is set anyway, a warning names the
   variable and the reference, so a missing entry shows up in the log.
 - Nothing a writer puts into the plugin configuration changes which names come from the environment:

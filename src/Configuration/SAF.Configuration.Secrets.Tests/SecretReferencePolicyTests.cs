@@ -498,7 +498,7 @@ public sealed class SecretReferencePolicyTests : IDisposable
     {
         var hostServices = HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: [first, second]);
 
-        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Host"] = "localhost" }, hostServices));
+        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Password"] = "secret://db/password" }, hostServices));
 
         Assert.Contains(nameof(SecretStoreOptions.EnvironmentOverrideNames), ex.Message, StringComparison.Ordinal);
         Assert.Contains($"'{second}'", ex.Message, StringComparison.Ordinal);
@@ -508,10 +508,10 @@ public sealed class SecretReferencePolicyTests : IDisposable
     public void ListedNamesDifferingOnlyInCase_AreOneName()
     {
         using var config = Resolve(
-            new() { ["Db:Host"] = "localhost" },
+            new() { ["Db:Password"] = "secret://db/password" },
             HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: ["db/pw", "DB/PW"]));
 
-        Assert.Equal("localhost", config["Db:Host"]);
+        Assert.Equal("value:app/db/password", config["Db:Password"]);
     }
 
     [Theory]
@@ -521,7 +521,7 @@ public sealed class SecretReferencePolicyTests : IDisposable
     {
         var hostServices = HostServices(new KeyBoundSecretReferencePolicy(), allowEnvironmentOverride: true, environmentOverrideNames: [name]);
 
-        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Host"] = "localhost" }, hostServices));
+        var ex = Assert.Throws<InvalidOperationException>(() => Resolve(new() { ["Db:Password"] = "secret://db/password" }, hostServices));
 
         Assert.Contains(nameof(SecretStoreOptions.EnvironmentOverrideNames), ex.Message, StringComparison.Ordinal);
     }
@@ -530,10 +530,21 @@ public sealed class SecretReferencePolicyTests : IDisposable
     public void ListedNames_AreNotChecked_WhenOverridesAreOff()
     {
         using var config = Resolve(
-            new() { ["Db:Host"] = "localhost" },
+            new() { ["Db:Password"] = "secret://db/password" },
             HostServices(new KeyBoundSecretReferencePolicy(), environmentOverrideNames: ["a/b", "a--b", ""]));
 
-        Assert.Equal("localhost", config["Db:Host"]);
+        Assert.Equal("value:app/db/password", config["Db:Password"]);
+    }
+
+    // The docs say the list is not used without a policy.
+    [Fact]
+    public void ListedNames_AreNotChecked_WithoutAPolicy()
+    {
+        using var config = Resolve(
+            new() { ["Db:Password"] = "secret://db/password" },
+            HostServices(policy: null, allowEnvironmentOverride: true, environmentOverrideNames: ["a/b", "a--b", ""]));
+
+        Assert.Equal("value:app/db/password", config["Db:Password"]);
     }
 
     private void RecordingProviders(ISecretStoreBuilder providers)
