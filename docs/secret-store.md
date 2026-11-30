@@ -40,6 +40,11 @@ sufficient privilege can". Understanding that boundary is important:
   sibling process that can spawn the service — can substitute **any** secret without touching the
   keystore or the encrypted file. That is why it defaults to `false`; see
   [Environment overrides](#environment-overrides).
+- **Whoever can write the configuration decides which key receives a secret.** Resolution replaces a
+  reference wherever it appears. If a party you trust less than the secret — a settings page, an API,
+  another node — can write the plugin configuration, it can put a reference into a key whose value
+  leaves the machine, such as a host name or a URL, and the plug-in sends the secret there. Register a
+  policy that binds each secret to its keys; see [Restricting references](#restricting-references).
 - **The writer is trusted — unless values are signed.** Provisioning (whoever calls `SetSecretAsync` —
   an installer, an admin tool) is assumed authorized, not adversarial. In particular,
   `PkcsSecretProtector`'s PKCS#7/CMS envelope encrypts each value (AES-256-CBC content key wrapped with
@@ -58,8 +63,8 @@ identity own the secrets.
 
 | Package | Purpose |
 |---|---|
-| `SAF.Configuration.Secrets.Contracts` | Interfaces and types: `ISecretStore`, `ISecretReader`, `ISecretWriter`, `ISecretStoreProvider`, `ISecretProtector`, `SecretStoreOptions`, `FileSecretStoreOptions`, `SecretReference` |
-| `SAF.Configuration.Secrets` | Provider implementations (Windows Credential Manager, file store), the default `PkcsSecretProtector`, the `SigningSecretProtector` decorator, and provider selection |
+| `SAF.Configuration.Secrets.Contracts` | Interfaces and types: `ISecretStore`, `ISecretReader`, `ISecretWriter`, `ISecretStoreProvider`, `ISecretProtector`, `ISecretReferencePolicy`, `SecretStoreOptions`, `FileSecretStoreOptions`, `SecretReference` |
+| `SAF.Configuration.Secrets` | Provider implementations (Windows Credential Manager, file store), the default `PkcsSecretProtector`, the `SigningSecretProtector` decorator, the reference policies (`KeyBoundSecretReferencePolicy`, `SecretReferenceAllowList`, `AnySecretReferencePolicy`), and provider selection |
 | `SAF.Configuration.Secrets.Extensions` | Plugin-system host-builder integration (`AddSecretStore`, `AddSecretConfigurationResolution`) |
 
 Reference `SAF.Configuration.Secrets.Extensions` from your host; it pulls in the other two.
@@ -179,8 +184,8 @@ Two independent axes control which provider is used:
 > Only a *failed selection* is retried: if no provider was available on the first attempt, the next call
 > selects again, so a provider whose availability is a runtime fact (a remote vault) can recover without
 > a restart. Configuration resolution treats obtaining the store the same way: when that fails during a
-> reload, the previously resolved values are kept and the next reload tries again, instead of latching
-> the failure for the process lifetime.
+> reload, the reload is applied as described under [failed reloads](#failed-reloads) and the next reload
+> tries again, instead of latching the failure for the process lifetime.
 
 ### Default registration
 
@@ -514,6 +519,16 @@ Besides injecting `ISecretStore` directly, SAF can resolve secrets **transparent
 put a reference instead of the value in your plugin configuration, and existing
 `IConfiguration`/`Bind`-based plug-ins receive the real secret with no code change.
 
+> **New plug-ins read their secrets from `ISecretStore`.** A plug-in that asks the store for its secret by
+> name (step 3 of [Getting Started](#getting-started)) keeps no reference in the configuration. On a
+> host without transparent resolution, nobody who can write the configuration can point that secret at
+> another key, and the host needs only `AddSecretStore`. Once the host also enables transparent
+> resolution, for example for older plug-ins, any key may refer to that secret too, unless a
+> [policy](#restricting-references) refuses it: with `KeyBoundSecretReferencePolicy` or
+> `SecretReferenceAllowList`, give secrets that are only read through `ISecretStore` names that the policy
+> allows at no key. Transparent resolution is for plug-ins that already bind their settings from
+> configuration.
+
 Enable it on the host builder (compose it with `AddSecretStore`, or use it on its own):
 
 ```csharp
@@ -580,13 +595,18 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 > exactly once.
 >
 > The standalone `IConfigurationBuilder.AddResolvedSecrets(...)` has no such control over when the root
-> is built. It resolves against the builder's sources as they stand at `Build()` time, which costs a
-> second materialization of those sources, and it cannot override a source added *after* it — those
-> providers answer first. A reference coming from such a source therefore **throws at startup**, naming
-> the configuration keys, rather than passing the literal `secret://…` token to the consumer as its
-> credential. Call `AddResolvedSecrets` last to avoid it.
+> is built. It resolves against the sources added before it, which costs a second materialization of
+> those sources. It cannot override a source added *after* it, because that source answers first, and a
+> reload can bring a reference into such a source at any time. A reload cannot stop the host, so that
+> reference could only reach the consumer as its literal `secret://…` token. **`AddResolvedSecrets`
+> must therefore be the last source of the builder:** a source added after it makes `Build()` throw an
+> `InvalidOperationException` naming that source, whether or not it holds a reference yet.
 >
-> That guarantee needs a builder that defers building until `Build()`. `ConfigurationManager` — the
+> Call it **once per builder**. A second call throws an `InvalidOperationException`: both would resolve
+> the same references, and the later one would override every value of the earlier one, including the
+> `null` of a reference the earlier one's [policy](#restricting-references) refused.
+>
+> The last-source rule needs a builder that defers building until `Build()`. `ConfigurationManager` — the
 > builder behind `Host.CreateApplicationBuilder().Configuration` and
 > `WebApplication.CreateBuilder().Configuration` — instead builds every source as soon as it is added, so
 > the resolver could see neither the later sources nor the fact that they shadow it. `AddResolvedSecrets`
@@ -603,7 +623,15 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 > ```
 >
 > For plug-in configuration, prefer `AddSecretConfigurationResolution` — it resolves against the composed
-> root and has none of these ordering constraints.
+> root and has none of these ordering constraints. Do not also call `AddResolvedSecrets` inside an
+> `AddPluginConfigurationSource` callback, nor chain in a root built with it (`AddConfiguration`): its
+> values would reach `AddSecretConfigurationResolution` already resolved, past the secret reference
+> policy, so building the plugin configuration throws an `InvalidOperationException` instead.
+>
+> That check cannot see everything: a *section* of a resolved root chained in, or secrets the host
+> resolves itself and adds as plain values, reach the plugin configuration unnoticed. The policy checks
+> the references in the plugin configuration and guards them against whoever writes it. Host code that
+> resolves secrets itself bypasses it by design.
 
 > **Enabling resolution does not change unrelated settings.** A value that is not a `secret://`
 > reference is served exactly as the undecorated configuration would serve it, empty strings included: a
@@ -617,6 +645,114 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 > `ISecretStore` and `SecretStoreOptions` registered on it directly — there is no separate bootstrap
 > phase, and no action is required to make that happen.
 
+### Failed reloads
+
+The first load fails the host when a reference cannot be resolved. A **reload** cannot do that: it
+runs while the host is up. When resolving the references of a reload fails — the store is
+unreachable, or an allowed reference names a secret the store does not hold — the reload is still
+applied, and a warning with the exception is logged:
+
+- A key that still refers to the **same secret** as before keeps its previously resolved value. Names
+  compare as the store compares them, so `secret://DB/PW` is the same secret as `secret://db/pw`.
+- A **new or changed** reference reads as `null`, not as its literal `secret://…` token.
+- A reference the [policy](#restricting-references) refuses reads as `null`, as on every load.
+- A key that **no longer holds a reference** serves its new value.
+
+The next reload tries again. Only when the reload fails before any reference is known, for example
+because the policy throws, are all previously resolved values kept unchanged.
+
+### Restricting references
+
+By default every key may refer to every secret. When parties that must not read the secrets can write
+the plugin configuration — a settings page, an API, another node — register a policy that binds each
+secret to its keys. SAF has two:
+
+- **`KeyBoundSecretReferencePolicy`** lets a key refer only to the secret whose name is spelled from it:
+  `OpcUaConnections:0:Password` to `opcuaconnections/0/password`, lowercased and with `:` as `/`. Nothing has to be
+  listed, so a plug-in can add a secret without a change to the host, as long as it names the secret
+  after its key. A key that contains `/` may refer to no secret, since `a/b` and `a:b` would share one
+  name. Nor may a key with a character that lower-cases to a letter configuration keys still tell apart
+  from it, such as the Kelvin sign `K` (U+212A, lower-cased `k`): `Kiosk` with that sign and `Kiosk`
+  with a plain `K` are two keys but would share one name. Letters such as `Ä` or `ß` are not affected.
+  Keys with control characters may refer to no secret either.
+- **`SecretReferenceAllowList`** lists the keys each secret may appear in, for names that do not follow
+  the key: a secret shared by several keys, or one in an array whose order may change. Entries match the
+  full key, array index included, so list a secret under every index it may move to, e.g. both
+  `OpcUaConnections:0:Password` and `OpcUaConnections:1:Password`; after a reorder, an index you did not
+  list reads as `null`. A writer can then swap secrets between those listed indexes, and with them the
+  connection each one is sent to, so list only indexes whose other settings are just as trusted.
+
+`AnySecretReferencePolicy` combines them, allowing what any of them allows:
+
+```csharp
+ps.Services.AddSecretReferencePolicy(new AnySecretReferencePolicy([
+    new KeyBoundSecretReferencePolicy(),
+    new SecretReferenceAllowList([
+        new("OpcUaConnections:0:User", "opcua/conn-1/user"),
+        new("OpcUaConnections:0:Password", "opcua/conn-1/password"),
+    ]),
+]));
+ps.AddSecretConfigurationResolution(o => o.Namespace = "myapp");
+```
+
+> **The allow list does not take a name away from the key it is spelled from.** In this combination,
+> `KeyBoundSecretReferencePolicy` also allows `opcua/conn-1/password` at the key `Opcua:Conn-1:Password`,
+> which the allow list does not list. A writer who adds an `Opcua` section with a `Conn-1` connection
+> and their own host gets that password if a plug-in reads that section. Give allow-listed secrets
+> names under a first segment that no plug-in reads as a configuration section, e.g.
+> `shared/opcua-conn-1/password`.
+
+- A reference the policy refuses **reads as `null`** in the resolved configuration and is logged as a
+  warning naming the key and the reference; the store is not read for it. This also holds for a reload
+  whose resolution fails for another reason (see [failed reloads](#failed-reloads)). One case serves
+  something else: with the standalone `AddResolvedSecrets(...)` chained into a `ConfigurationManager`
+  (`builder.Configuration.AddConfiguration(resolved)`), the `ConfigurationManager` treats `null` as
+  missing and falls back to its own sources. If those load the same file, as the default
+  `appsettings.json` of `Host.CreateApplicationBuilder` does, it serves the token. Remove such sources
+  first, e.g. with `builder.Configuration.Sources.Clear()`, or start from
+  `Host.CreateEmptyApplicationBuilder`.
+- A refused reference does not fail startup.
+- **A policy does not stop a writer from failing startup.** An *allowed* reference to a secret the
+  store does not hold still throws with `ThrowOnUnresolvedReference` (the default), and with
+  `KeyBoundSecretReferencePolicy` every key may refer to the name spelled from it: a writer who adds
+  `"Junk": { "X": "secret://junk/x" }` stops the next start, and every reload after it fails to resolve
+  (see [failed reloads](#failed-reloads)). The policy keeps writers from *reading* secrets, not from breaking the
+  configuration.
+- The policy is asked on every load and every reload, so a reference written while the host runs is
+  refused as soon as the configuration reloads. A refusal is logged once: reloads that keep the same
+  reference at the same key do not repeat the warning, and it reappears only after the reference was
+  removed or changed. Control characters in the key and the reference are logged escaped
+  (`\u000A`), so a line break written into the configuration cannot start a line of its own in the log.
+- Both policies match keys case-insensitively, as configuration keys match, and names the way the store
+  looks them up (see [Secret names](#secret-names)). Implement `ISecretReferencePolicy` for other rules,
+  and compare the same way: keys with `StringComparison.OrdinalIgnoreCase`, names after
+  `SecretTargetName.Build(null, name)`. Whoever writes the configuration controls the spelling, so a key
+  can arrive as `myplugin:host` and a name as `DB/PW`; an ordinal comparison would let both past a
+  refusal.
+- A container takes one policy: a second `AddSecretReferencePolicy` throws instead of replacing the
+  first and lifting its restrictions. Combine several with `AnySecretReferencePolicy`. The
+  configuration load throws as well if another `ISecretReferencePolicy` is registered beside it (e.g.
+  with `AddSingleton`), or if it is replaced (`Replace`) or removed (`RemoveAll`) later. Keyed
+  registrations are ignored.
+- With the standalone `AddResolvedSecrets(...)`, pass the policy as its `policy` argument:
+  `.AddResolvedSecrets(o => o.Namespace = "myapp", policy: policy)`. Asking it then does not run
+  `configureProviders`, which runs only once the store is read. The standalone overload logs nothing
+  unless it gets a `loggerFactory` argument, such as the host's `ILoggerFactory`. Pass one so refusals
+  and failed reloads are logged: `.AddResolvedSecrets(o => o.Namespace = "myapp", policy: policy,
+  loggerFactory: loggerFactory)`. The store uses the same factory.
+- **A policy registered inside `configureProviders` is not used** by the standalone overload. The load
+  throws an `InvalidOperationException` when it finds one, but it can only find it once the store is
+  read, because only then does `configureProviders` run. A load whose references are all refused or all
+  supplied by [environment overrides](#environment-overrides) never reads the store, so it does not
+  notice the misplaced policy and resolves every reference without restriction. If the store is first
+  read on a reload, the exception is logged as a failed reload, which you see only with a
+  `loggerFactory`. Always pass the policy as the `policy` argument.
+
+> **Keep the policy out of the writers' reach.** Build it in code, not from configuration those parties
+> can change, or they extend it. The policy binds a secret to its keys, not to where the plug-in sends
+> it: a writer who can change `OpcUaConnections:0:Host` still redirects the password. Keep the keys that
+> decide where a secret goes out of their reach as well.
+
 ## Options
 
 `SecretStoreOptions` (configure via the `AddSecretStore` / `AddSecretConfigurationResolution` callback):
@@ -628,6 +764,7 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 | `ReferencePrefix` | `"secret://"` | Marks a configuration value as a secret reference (transparent resolution). |
 | `AllowEnvironmentOverride` | `false` | When resolving a reference, check a derived environment variable before the store. See [Environment overrides](#environment-overrides). |
 | `EnvironmentVariablePrefix` | `"SECRET"` | Prefix of that environment variable. |
+| `EnvironmentOverrideNames` | empty | With a secret reference policy, the only names read from the environment when `AllowEnvironmentOverride` is on. Not used without a policy. See [Environment overrides with a policy](#environment-overrides-with-a-policy). |
 | `ThrowOnUnresolvedReference` | `true` | Throw when a `secret://` reference cannot be resolved, instead of passing it through as `null`. |
 | `ResolveTimeout` | `30s` | Upper bound on resolving all references of one configuration load. Configuration loads synchronously, so without it an unreachable store hangs startup with no diagnostic. `Timeout.InfiniteTimeSpan` waits forever. Enforced by bounding the wait itself, so it also applies to a provider that blocks in a synchronous call and never observes cancellation. |
 
@@ -643,6 +780,9 @@ Then reference secrets in the plugin configuration with the `secret://` prefix:
 A secret name is a logical key such as `opcua/connection-1/password`. The active `Namespace` is
 prepended to form the physical store key (e.g. `myapp/opcua/connection-1/password`). Names are not
 secret and may be committed to configuration and source control.
+
+A name cannot contain a NUL character: the store throws an `ArgumentException` instead. The Windows
+Credential Manager would end the name at the NUL and read the secret named by the part before it.
 
 The physical store key is **case-insensitive** — `Namespace` and the name are both lower-cased before
 use, once, for every provider alike. This matches the Windows Credential Manager, which treats target
@@ -682,16 +822,83 @@ case-sensitive, note the lower-casing: `secret://Db/Password` reads `SECRET__mya
 > **The derivation is readable, not injective.** `/` becomes `__` while every other non-alphanumeric
 > character becomes a single `_`, so two names can map onto one variable: under namespace `myapp`,
 > both `a/b` and `a--b` yield `SECRET__myapp__a__b`, and both `a-b` and `a.b` yield
-> `SECRET__myapp__a_b`. Setting that variable overrides *every* name mapping to it. Readable names
-> were preferred over injective ones because an operator types these by hand; the risk only becomes
-> real if two of your secret names differ solely in their non-alphanumeric characters, so avoid that
-> pairing, or leave overrides off.
+> `SECRET__myapp__a_b`. Readable names were preferred over injective ones because an operator types
+> these by hand.
+>
+> Without a secret reference policy that does not matter: whoever writes the configuration may refer
+> to every secret anyway. With a policy it does, see
+> [Environment overrides with a policy](#environment-overrides-with-a-policy).
 
 Because the override is checked *before* the store, it wins over a correctly provisioned keystore
 entry unconditionally, and the value it supplies never passes through the store's at-rest protection.
 That is what makes enabling it a widening of the trust boundary to everyone who can set the process
 environment, and why it is off by default. When an override is applied the resolver logs it at
 `Debug` with the reference and the variable name (never the value).
+
+### Environment overrides with a policy
+
+With a [secret reference policy](#restricting-references) such as `KeyBoundSecretReferencePolicy`,
+whoever writes the configuration picks the names by picking the keys. A name that shares a variable with
+another one would read the value set for the other: a writer who adds a connection `Conn_1` next to
+`Conn-1` would get `Conn-1`'s password. Which name a variable was set for cannot be told from the
+configuration, since the writer controls it. So the host says it:
+
+**When a secret reference policy is registered, only the names listed in `EnvironmentOverrideNames`
+are read from the environment.** Every other name is read from the store. Without a policy the list is
+not used, and every name is read from the environment as described above.
+
+```csharp
+ps.Services.AddSecretReferencePolicy(new KeyBoundSecretReferencePolicy());
+ps.AddSecretConfigurationResolution(o =>
+{
+    o.Namespace = "myapp";
+    o.AllowEnvironmentOverride = true;
+    o.EnvironmentOverrideNames.Add("opcua/conn-1/password");
+});
+```
+
+- List exact logical names, spelled as in the reference without `secret://`; case does not matter.
+  There are no wildcards: within a prefix such as `opcua/*`, a writer could pick a colliding name again.
+- Listed names that share a variable, such as `opcua/conn-1/password` and `opcua/conn_1/password`, make
+  the configuration load throw an `InvalidOperationException` naming them, because the variable cannot
+  tell which of them it was set for. An empty entry throws as well. The list is checked by the first
+  load that resolves a reference under the policy; without a policy it is neither used nor checked.
+- A name that is not listed is read from the store. If its variable is set anyway, a warning names the
+  variable and the reference, so a missing entry shows up in the log.
+- Nothing a writer puts into the plugin configuration changes which names come from the environment:
+  a colliding name the writer adds is read from the store, and the listed name still comes from its
+  variable.
+
+**Let the operator maintain the list.** SAF does not bind `SecretStoreOptions` from configuration. For
+whoever sets the variables to list the names as well, without a new build of the host, bind the options
+from the host configuration once:
+
+```csharp
+builder.Services.Configure<SecretStoreOptions>(builder.Configuration.GetSection("SecretStore"));
+```
+
+The operator then sets, next to the variable:
+
+```text
+SecretStore__EnvironmentOverrideNames__0=opcua/conn-1/password
+SECRET__myapp__opcua__conn_1__password=…
+```
+
+A plug-in that adds a secret then needs no change to the host either, as long as its secret is named
+after its key (see [Restricting references](#restricting-references)).
+
+> **Keep the list out of the writers' reach.** Whoever can extend the list can list a name that shares
+> a variable with a listed one and read its value, and whoever can set `AllowEnvironmentOverride` can
+> turn overrides on. Bind the options only from sources the parties the policy guards against cannot
+> change: the process environment, or a host settings file they do not write. If
+> `PluginSettingsFilePath` points at the host's `appsettings.json`, plugin and host configuration are one
+> file, and a writer of the plugin configuration could add a `SecretStore` section to it. Bind from the
+> environment only then:
+>
+> ```csharp
+> builder.Services.Configure<SecretStoreOptions>(
+>     new ConfigurationBuilder().AddEnvironmentVariables().Build().GetSection("SecretStore"));
+> ```
 
 ## Provisioning secrets
 

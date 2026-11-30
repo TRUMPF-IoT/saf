@@ -9,6 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using NSubstitute;
 using SAF.Configuration.Secrets;
+using SAF.Configuration.Secrets.Configuration;
 using SAF.Configuration.Secrets.Contracts;
 using SAF.Configuration.Secrets.Extensions;
 using SAF.PluginSystem.Hosting;
@@ -114,6 +115,111 @@ public class PluginSystemHostBuilderExtensionsTests
         var context = host.Services.GetRequiredService<IPluginSystemHostContext>();
 
         Assert.Equal("resolved:saf/db/pw", context.PluginConfiguration["MyPlugin:Password"]);
+    }
+
+    [Fact]
+    public void AddSecretConfigurationResolution_HidesAReferenceThePolicyRefuses_ThroughRealHost()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        var pluginSystemBuilder = builder.AddPluginSystem(_ => { });
+
+        pluginSystemBuilder.AddPluginConfigurationSource(source =>
+            source.Builder.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["MyPlugin:Password"] = "secret://db/pw",
+                ["MyPlugin:Host"] = "secret://db/pw",
+            }));
+        pluginSystemBuilder.Services.AddSecretReferencePolicy(new SecretReferenceAllowList([new("MyPlugin:Password", "db/pw")]));
+        pluginSystemBuilder.AddSecretConfigurationResolution(
+            configureProviders: providers => providers.AddProvider<FakeSecretProvider>());
+
+        using var host = builder.Build();
+        var context = host.Services.GetRequiredService<IPluginSystemHostContext>();
+
+        Assert.Equal("resolved:saf/db/pw", context.PluginConfiguration["MyPlugin:Password"]);
+        Assert.Null(context.PluginConfiguration["MyPlugin:Host"]);
+    }
+
+    // The way docs/secret-store.md tells hosts to let the operator maintain the list.
+    [Fact]
+    public void EnvironmentOverrideNames_BoundFromHostConfiguration_LetAListedNameComeFromTheEnvironment()
+    {
+        const string variable = "SECRET__saf__bound__pw";
+        Environment.SetEnvironmentVariable(variable, "from-environment");
+        try
+        {
+            var builder = Host.CreateApplicationBuilder();
+            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["SecretStore:EnvironmentOverrideNames:0"] = "bound/pw",
+            });
+            builder.Services.Configure<SecretStoreOptions>(builder.Configuration.GetSection("SecretStore"));
+            var pluginSystemBuilder = builder.AddPluginSystem(_ => { });
+
+            pluginSystemBuilder.AddPluginConfigurationSource(source =>
+                source.Builder.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["MyPlugin:Password"] = "secret://bound/pw",
+                    ["MyPlugin:User"] = "secret://bound/user",
+                }));
+            pluginSystemBuilder.Services.AddSecretReferencePolicy(new SecretReferenceAllowList(
+                [new("MyPlugin:Password", "bound/pw"), new("MyPlugin:User", "bound/user")]));
+            pluginSystemBuilder.AddSecretConfigurationResolution(
+                o => o.AllowEnvironmentOverride = true,
+                providers => providers.AddProvider<FakeSecretProvider>());
+
+            using var host = builder.Build();
+            var context = host.Services.GetRequiredService<IPluginSystemHostContext>();
+
+            Assert.Equal("from-environment", context.PluginConfiguration["MyPlugin:Password"]);
+            Assert.Equal("resolved:saf/bound/user", context.PluginConfiguration["MyPlugin:User"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+        }
+    }
+
+    // That resolver would hand the policy-checked one values that are already resolved.
+    [Fact]
+    public void AddSecretConfigurationResolution_RefusesAPluginSourceThatResolvesSecretsItself()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        var pluginSystemBuilder = builder.AddPluginSystem(_ => { });
+
+        pluginSystemBuilder.AddPluginConfigurationSource(source => source.Builder
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["MyPlugin:Host"] = "secret://db/pw" })
+            .AddResolvedSecrets(configureProviders: providers => providers.AddProvider<FakeSecretProvider>()));
+        pluginSystemBuilder.Services.AddSecretReferencePolicy(new SecretReferenceAllowList([new("MyPlugin:Password", "db/pw")]));
+        pluginSystemBuilder.AddSecretConfigurationResolution(
+            configureProviders: providers => providers.AddProvider<FakeSecretProvider>());
+
+        using var host = builder.Build();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => host.Services.GetRequiredService<IPluginSystemHostContext>());
+        Assert.Contains("already resolves secret references", ex.Message, StringComparison.Ordinal);
+    }
+
+    // The pattern docs/secret-store.md shows for a ConfigurationManager, copied into a plugin source.
+    [Fact]
+    public void AddSecretConfigurationResolution_RefusesAPluginSourceThatChainsAResolvedRoot()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        var pluginSystemBuilder = builder.AddPluginSystem(_ => { });
+        var resolved = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["MyPlugin:Host"] = "secret://db/pw" })
+            .AddResolvedSecrets(configureProviders: providers => providers.AddProvider<FakeSecretProvider>())
+            .Build();
+
+        pluginSystemBuilder.AddPluginConfigurationSource(source => source.Builder.AddConfiguration(resolved));
+        pluginSystemBuilder.Services.AddSecretReferencePolicy(new SecretReferenceAllowList([new("MyPlugin:Password", "db/pw")]));
+        pluginSystemBuilder.AddSecretConfigurationResolution(
+            configureProviders: providers => providers.AddProvider<FakeSecretProvider>());
+
+        using var host = builder.Build();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => host.Services.GetRequiredService<IPluginSystemHostContext>());
+        Assert.Contains("already resolves secret references", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

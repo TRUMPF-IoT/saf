@@ -5,6 +5,7 @@
 namespace SAF.Configuration.Secrets.Configuration;
 
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using SAF.Configuration.Secrets;
 using SAF.Configuration.Secrets.Contracts;
 
@@ -19,11 +20,12 @@ public static class SecretConfigurationBuilderExtensions
     /// that are references and leaving all other values untouched.
     /// </summary>
     /// <remarks>
-    /// The sources to resolve are read when the builder is built, not when this method is called, so a
-    /// source registered afterwards is resolved as well. The cost is that those sources are built twice -
-    /// once for the builder, once for the resolver - because a provider can only read the composed
-    /// configuration by composing it itself. Hosts that build the root themselves avoid this; see the
-    /// plugin system integration in SAF.Configuration.Secrets.Extensions.
+    /// Call it last: a source added after it makes <c>Build()</c> throw an <see cref="InvalidOperationException"/>,
+    /// because that source would answer first and a secret reference in it, also one a reload brings in, would
+    /// reach the consumer as its literal token. The sources before it are built twice - once for the builder,
+    /// once for the resolver - because a provider can only read the composed configuration by composing it
+    /// itself. Hosts that build the root themselves avoid this; see the plugin system integration in
+    /// SAF.Configuration.Secrets.Extensions.
     /// </remarks>
     /// <param name="builder">The configuration builder.</param>
     /// <param name="configure">An optional callback to configure <see cref="SecretStoreOptions"/>.</param>
@@ -31,15 +33,31 @@ public static class SecretConfigurationBuilderExtensions
     /// An optional callback to register providers explicitly, in priority order. When omitted, all
     /// built-in providers for the current platform are registered.
     /// </param>
+    /// <param name="policy">
+    /// An optional policy that restricts which keys may refer to which secrets; without it, every reference is
+    /// resolved. It is passed here, not registered in <paramref name="configureProviders"/>, so asking it does
+    /// not run that callback.
+    /// </param>
+    /// <param name="loggerFactory">
+    /// An optional logger factory for the resolver's warnings, such as a refused reference, and for the store;
+    /// without it, nothing is logged.
+    /// </param>
     /// <returns>The same <see cref="IConfigurationBuilder"/> instance for chaining.</returns>
+    /// <exception cref="InvalidOperationException"><c>AddResolvedSecrets</c> was already called on the builder.</exception>
     public static IConfigurationBuilder AddResolvedSecrets(
         this IConfigurationBuilder builder,
         Action<SecretStoreOptions>? configure = null,
-        Action<ISecretStoreBuilder>? configureProviders = null)
+        Action<ISecretStoreBuilder>? configureProviders = null,
+        ISecretReferencePolicy? policy = null,
+        ILoggerFactory? loggerFactory = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        ThrowIfBuiltEagerly(builder);
+        ThrowIfAlreadyResolving(builder);
 
-        return builder.AddResolvedSecrets(hostServices: null, configure, configureProviders);
+        builder.Add(new SecretResolvingConfigurationSource(
+            configure, configureProviders, new StandaloneResolution(policy, loggerFactory), hostServices: null));
+        return builder;
     }
 
     /// <summary>
@@ -55,9 +73,26 @@ public static class SecretConfigurationBuilderExtensions
     {
         ArgumentNullException.ThrowIfNull(builder);
         ThrowIfBuiltEagerly(builder);
+        ThrowIfAlreadyResolving(builder);
 
-        builder.Add(new SecretResolvingConfigurationSource(configure, configureProviders, hostServices));
+        builder.Add(new SecretResolvingConfigurationSource(configure, configureProviders, standalone: null, hostServices));
         return builder;
+    }
+
+    // Each resolving source reads the same references and the later one overrides every value of the earlier,
+    // so the earlier one never takes effect - nor does its policy: a later call without one would resolve the
+    // references the earlier one refused.
+    private static void ThrowIfAlreadyResolving(IConfigurationBuilder builder)
+    {
+        if (!builder.Sources.Any(source => source is SecretResolvingConfigurationSource))
+        {
+            return;
+        }
+
+        throw new InvalidOperationException(
+            $"{nameof(AddResolvedSecrets)} was already called on this builder. A second call would resolve the " +
+            "same references again and override every value of the first, including the null of a reference " +
+            "the first one's policy refused. Call it once.");
     }
 
     // A builder that is its own configuration root - ConfigurationManager, behind

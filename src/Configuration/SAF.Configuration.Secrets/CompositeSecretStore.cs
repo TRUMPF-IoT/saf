@@ -72,10 +72,16 @@ internal sealed class CompositeSecretStore : ISecretStore
 
     // Built before the provider is selected, so an invalid name is reported as such instead of as
     // whatever selection happens to fail first. A whitespace name would otherwise reach the provider as
-    // a well-formed "<namespace>/ " key and pass its own guard.
+    // a well-formed "<namespace>/ " key and pass its own guard. A NUL would end the name early for the
+    // Windows Credential Manager, which would then read the secret named by the part before it.
     private string BuildTargetName(string name)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (name.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new ArgumentException("A secret name cannot contain a NUL character.", nameof(name));
+        }
+
         return SecretTargetName.Build(_options.Namespace, name);
     }
 

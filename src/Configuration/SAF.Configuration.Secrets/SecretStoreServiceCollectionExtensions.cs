@@ -38,6 +38,34 @@ public static class SecretStoreServiceCollectionExtensions
     }
 
     /// <summary>
+    /// Restricts transparent configuration resolution to the references <paramref name="policy"/> allows: a
+    /// reference it refuses reads as <see langword="null"/> and is logged, and the store is not read for it.
+    /// Without a policy, every reference is resolved.
+    /// </summary>
+    /// <remarks>
+    /// Resolution uses exactly one policy: if another <see cref="ISecretReferencePolicy"/> is registered beside it,
+    /// or it is replaced or removed later, the configuration load throws instead of resolving without it.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">A policy is already registered.</exception>
+    public static IServiceCollection AddSecretReferencePolicy(this IServiceCollection services, ISecretReferencePolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(policy);
+
+        // Keyed registrations are skipped: resolution never asks for them.
+        if (services.Any(descriptor => descriptor.ServiceType == typeof(ISecretReferencePolicy) && !descriptor.IsKeyedService))
+        {
+            throw new InvalidOperationException(
+                $"An {nameof(ISecretReferencePolicy)} is already registered. A second one would replace it and lift "
+                + "its restrictions, so put every allowed reference into one policy.");
+        }
+
+        services.AddSingleton(policy);
+        services.AddSingleton(new RegisteredSecretReferencePolicy(policy));
+        return services;
+    }
+
+    /// <summary>
     /// Registers the Windows Credential Manager provider. A no-op on non-Windows platforms, so it is
     /// safe to call unconditionally; the selector then falls back to another available provider.
     /// </summary>

@@ -151,6 +151,7 @@ public class CompositeSecretStoreTests
     [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]
+    [InlineData("db/pw\0x")]
     public async Task Operations_Throw_OnInvalidName_BeforeSelectingAProvider(string? name)
     {
         var provider = MakeProvider("file", available: true);

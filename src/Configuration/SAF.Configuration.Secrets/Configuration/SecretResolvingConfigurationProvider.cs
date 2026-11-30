@@ -4,6 +4,7 @@
 
 namespace SAF.Configuration.Secrets.Configuration;
 
+using System.Globalization;
 using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,7 +17,8 @@ using SAF.Configuration.Secrets.Contracts;
 /// <summary>
 /// A configuration provider that replaces secret references (values starting with
 /// <see cref="SecretStoreOptions.ReferencePrefix"/>) in the underlying configuration with the resolved
-/// secret. Values that are not references are left untouched. When
+/// secret. Values that are not references are left untouched, and a reference the registered
+/// <see cref="ISecretReferencePolicy"/> refuses reads as <see langword="null"/>. When
 /// <see cref="SecretStoreOptions.AllowEnvironmentOverride"/> is enabled, an environment variable derived
 /// from the store key takes precedence over the store (for provisioning in CI/containers).
 /// </summary>
@@ -29,45 +31,50 @@ using SAF.Configuration.Secrets.Contracts;
 internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvider, IDisposable
 {
     private readonly IConfiguration _inner;
-    private readonly IReadOnlyList<IConfigurationProvider> _shadowingProviders;
     private readonly bool _isChainedRoot;
     private readonly SecretStoreOptions _options;
     // PublicationOnly: the default mode caches a factory exception, latching a transient failure - a
     // custom provider's constructor, a shutdown race - for the process lifetime.
+    private readonly Lazy<IServiceProvider> _services;
     private readonly Lazy<ISecretReader> _reader;
+    private readonly Lazy<ISecretReferencePolicy> _policy;
     private readonly ILogger _logger;
+    // Read only once a restrictive policy is known: without one the list is not used, so it is not checked either.
+    private readonly Lazy<HashSet<string>> _environmentOverrideNames;
     private readonly IDisposable? _innerReloadRegistration;
     private ServiceProvider? _standaloneServices;
+    private readonly Lock _refusalsLock = new();
+    private HashSet<KeyValuePair<string, string>> _loggedRefusals = [];
+    private Dictionary<string, string> _resolvedNames = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="inner">The configuration whose secret references are resolved.</param>
-    /// <param name="shadowingProviders">
-    /// The providers of <paramref name="inner"/> that come after this one in the configuration this
-    /// provider is part of. A reference supplied by one of them cannot be overridden here, so it is
-    /// reported instead of being passed through as its literal token.
-    /// </param>
     /// <param name="isChainedRoot">
     /// <see langword="true"/> when <paramref name="inner"/> is chained into the same configuration as this
     /// provider and owned by that chain, <see langword="false"/> when it was built by (and belongs to) the
     /// source that created this provider. It also decides who reports a reload: a chained inner root is
     /// muted, so this provider raises the notification for every change, not only for changed secrets.
     /// </param>
+    /// <param name="standalone">
+    /// The policy and logger factory of the standalone overload; <see langword="null"/> with
+    /// <paramref name="hostServices"/>, which supply both.
+    /// </param>
     public SecretResolvingConfigurationProvider(
         IConfiguration inner,
-        IReadOnlyList<IConfigurationProvider> shadowingProviders,
         bool isChainedRoot,
         Action<SecretStoreOptions>? configure,
         Action<ISecretStoreBuilder>? configureProviders,
+        StandaloneResolution? standalone,
         IServiceProvider? hostServices)
     {
         ArgumentNullException.ThrowIfNull(inner);
-        ArgumentNullException.ThrowIfNull(shadowingProviders);
 
         if (hostServices is not null)
         {
             _options = hostServices.GetRequiredService<IOptions<SecretStoreOptions>>().Value;
-            _reader = new Lazy<ISecretReader>(
-                () => hostServices.GetRequiredService<ISecretStore>(), LazyThreadSafetyMode.PublicationOnly);
+            _services = new Lazy<IServiceProvider>(hostServices);
             _logger = hostServices.GetRequiredService<ILogger<SecretResolvingConfigurationProvider>>();
+            _policy = new Lazy<ISecretReferencePolicy>(
+                () => GetSingleRegisteredPolicy(hostServices), LazyThreadSafetyMode.PublicationOnly);
         }
         else
         {
@@ -75,12 +82,18 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             // options are needed even before a reader is built, so derive them directly from the callback.
             _options = new SecretStoreOptions();
             configure?.Invoke(_options);
-            _reader = new Lazy<ISecretReader>(
-                () => BuildStandaloneReader(configure, configureProviders), LazyThreadSafetyMode.PublicationOnly);
-            // No host ILoggerFactory to attach to either; the standalone overload never logged anything before.
-            _logger = NullLogger<SecretResolvingConfigurationProvider>.Instance;
+            _services = new Lazy<IServiceProvider>(
+                () => BuildStandaloneServices(configure, configureProviders, standalone?.LoggerFactory),
+                LazyThreadSafetyMode.PublicationOnly);
+            // Both passed in, not taken from the standalone container: using them must not run
+            // configureProviders, which runs only once the store is read.
+            _logger = standalone?.LoggerFactory?.CreateLogger<SecretResolvingConfigurationProvider>()
+                ?? NullLogger<SecretResolvingConfigurationProvider>.Instance;
+            _policy = new Lazy<ISecretReferencePolicy>(standalone?.Policy ?? new UnrestrictedSecretReferencePolicy());
         }
 
+        _reader = new Lazy<ISecretReader>(
+            () => _services.Value.GetRequiredService<ISecretStore>(), LazyThreadSafetyMode.PublicationOnly);
         if (_options.ResolveTimeout <= TimeSpan.Zero && _options.ResolveTimeout != Timeout.InfiniteTimeSpan)
         {
             throw new InvalidOperationException(
@@ -88,28 +101,69 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
                 $"must be positive, or {nameof(Timeout)}.{nameof(Timeout.InfiniteTimeSpan)} to wait indefinitely.");
         }
 
+        _environmentOverrideNames = new Lazy<HashSet<string>>(ReadEnvironmentOverrideNames, LazyThreadSafetyMode.PublicationOnly);
+
         _inner = inner;
-        _shadowingProviders = shadowingProviders;
         _isChainedRoot = isChainedRoot;
         _innerReloadRegistration = ChangeToken.OnChange(() => _inner.GetReloadToken(), Reload);
     }
 
+    // GetService returns the last registration, so a policy registered after AddSecretReferencePolicy (a plain
+    // AddSingleton) would silently lift its restrictions; so would a Replace or RemoveAll, which leaves one or
+    // no registration and is only seen against the policy AddSecretReferencePolicy remembered.
+    private static ISecretReferencePolicy GetSingleRegisteredPolicy(IServiceProvider services)
+    {
+        var policies = services.GetServices<ISecretReferencePolicy>().ToList();
+        if (policies.Count > 1)
+        {
+            throw new InvalidOperationException(
+                $"{policies.Count} {nameof(ISecretReferencePolicy)} registrations were found, but transparent resolution "
+                + $"uses exactly one. Combine them with {nameof(AnySecretReferencePolicy)} and register that once.");
+        }
+
+        var policy = policies.SingleOrDefault();
+        var registered = services.GetService<RegisteredSecretReferencePolicy>();
+        if (registered is not null && !ReferenceEquals(registered.Policy, policy))
+        {
+            throw new InvalidOperationException(
+                $"The {nameof(ISecretReferencePolicy)} registered with AddSecretReferencePolicy was replaced or removed, "
+                + $"which would lift its restrictions. Combine policies with {nameof(AnySecretReferencePolicy)} and "
+                + "register that once instead.");
+        }
+
+        return policy ?? new UnrestrictedSecretReferencePolicy();
+    }
+
     // Initial Load() intentionally lets a build-up exception (an unresolved reference, or the store
     // itself throwing) propagate: the host should fail fast rather than start with a missing credential.
-    public override void Load() => Data = BuildData();
+    public override void Load() => Apply(Resolve(ScanReferences()));
 
     // Unlike Load(), a failure here must never reach the ChangeToken/file-watcher callback thread that
     // invokes it, or it takes the whole host down over what may be a transient store/reload failure.
     // Keep serving the last-known-good Data instead.
     private void Reload()
     {
-        Dictionary<string, string?> newData;
+        LoadResult result;
         try
         {
-            newData = BuildData();
+            var scan = ScanReferences();
+            try
+            {
+                result = Resolve(scan);
+            }
+            catch (Exception ex)
+            {
+                // The policy has decided by now, so a refused reference still reads as null, and no new
+                // reference is handed out as its literal token.
+                _logger.LogWarning(
+                    ex,
+                    "Failed to resolve the secret references of a reload; a key that still refers to the same secret keeps its previous value, every other reference reads as null.");
+                result = KeepPreviousValues(scan);
+            }
         }
         catch (Exception ex)
         {
+            // Nothing is known about the new references, so the previous values are all there is.
             _logger.LogWarning(ex, "Failed to reload secret-resolved configuration; keeping the previously resolved values.");
 
             // A chained inner root is muted, so its own changes reach consumers only through this
@@ -123,75 +177,206 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             return;
         }
 
-        var changed = !DataEquals(Data, newData);
-        Data = newData;
+        var changed = !DataEquals(Data, result.Data);
+        Apply(result);
         if (changed || _isChainedRoot)
         {
             OnReload();
         }
     }
 
-    private Dictionary<string, string?> BuildData()
+    private void Apply(LoadResult result)
     {
-        var references = new Dictionary<string, SecretReference>(StringComparer.Ordinal);
-        var referencedKeys = new List<KeyValuePair<string, string>>();
+        Data = result.Data;
+        _resolvedNames = result.Names;
+        LogRefusals(result.Refusals);
+    }
 
-        foreach (var pair in _inner.AsEnumerable())
+    // Logged once the null is served: a reload that keeps the previous values serves none, so a warning
+    // saying the key reads as null would be wrong. A refusal already logged by the previous load is not
+    // logged again, or every unrelated reload would repeat it.
+    private void LogRefusals(List<KeyValuePair<string, SecretReference>> refusals)
+    {
+        var current = refusals
+            .Select(pair => new KeyValuePair<string, string>(pair.Key, pair.Value.ToString()))
+            .ToHashSet();
+
+        lock (_refusalsLock)
         {
-            if (pair.Value is not null && SecretReference.TryParse(pair.Value, _options.ReferencePrefix, out var reference))
+            foreach (var (key, reference) in current.Where(refusal => !_loggedRefusals.Contains(refusal)))
             {
-                references.TryAdd(reference.Name, reference);
-                referencedKeys.Add(new KeyValuePair<string, string>(pair.Key, reference.Name));
+                _logger.LogWarning(
+                    "The secret reference '{Reference}' at '{Key}' is not allowed there by the secret reference policy; it is not resolved, and this configuration serves null for the key.",
+                    EscapeControlCharacters(reference),
+                    EscapeControlCharacters(key));
+            }
+
+            _loggedRefusals = current;
+        }
+    }
+
+    // Keys and references come from whoever writes the configuration; a line break in them would start a
+    // line of its own in the log.
+    private static string EscapeControlCharacters(string text)
+    {
+        if (!text.Any(char.IsControl))
+        {
+            return text;
+        }
+
+        var builder = new StringBuilder(text.Length);
+        foreach (var character in text)
+        {
+            if (char.IsControl(character))
+            {
+                builder.Append(CultureInfo.InvariantCulture, $"\\u{(int)character:X4}");
+            }
+            else
+            {
+                builder.Append(character);
             }
         }
 
-        var data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        if (referencedKeys.Count == 0)
+        return builder.ToString();
+    }
+
+    private ReferenceScan ScanReferences()
+    {
+        var references = new Dictionary<string, SecretReference>(StringComparer.Ordinal);
+        var referencedKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var refusals = new List<KeyValuePair<string, SecretReference>>();
+
+        foreach (var pair in _inner.AsEnumerable())
         {
-            return data;
+            if (pair.Value is null || !SecretReference.TryParse(pair.Value, _options.ReferencePrefix, out var reference))
+            {
+                continue;
+            }
+
+            if (!_policy.Value.Allows(pair.Key, reference))
+            {
+                refusals.Add(new KeyValuePair<string, SecretReference>(pair.Key, reference));
+                continue;
+            }
+
+            references.TryAdd(reference.Name, reference);
+            referencedKeys[pair.Key] = reference.Name;
         }
 
-        ThrowIfShadowed(referencedKeys);
+        return new ReferenceScan(references, referencedKeys, refusals);
+    }
+
+    private LoadResult Resolve(ReferenceScan scan)
+    {
+        var data = NullsForRefusals(scan);
+        if (scan.ReferencedKeys.Count == 0)
+        {
+            return new LoadResult(data, scan.ReferencedKeys, scan.Refusals);
+        }
 
         // Once per distinct reference, not once per configuration key: the same secret is routinely
         // referenced from several keys, and every resolution is a round-trip to the store.
-        var resolved = ResolveAll(references.Values);
-        foreach (var pair in referencedKeys)
+        var resolved = ResolveAll(scan.References.Values, FindNamesNotReadFromEnvironment(scan.References.Values));
+        foreach (var (key, name) in scan.ReferencedKeys)
         {
-            data[pair.Key] = resolved[pair.Value];
+            data[key] = resolved[name];
+        }
+
+        return new LoadResult(data, scan.ReferencedKeys, scan.Refusals);
+    }
+
+    // Only a key that still refers to the secret it was resolved from keeps that value - compared as the store
+    // compares names, so a change of case keeps it too; any other reference reads as null rather than as its
+    // literal token. A key that no longer holds a reference serves its new value.
+    private LoadResult KeepPreviousValues(ReferenceScan scan)
+    {
+        var data = NullsForRefusals(scan);
+        foreach (var (key, name) in scan.ReferencedKeys)
+        {
+            data[key] = _resolvedNames.TryGetValue(key, out var previousName)
+                && string.Equals(
+                    SecretTargetName.Build(ns: null, previousName), SecretTargetName.Build(ns: null, name), StringComparison.Ordinal)
+                && Data.TryGetValue(key, out var previousValue)
+                    ? previousValue
+                    : null;
+        }
+
+        return new LoadResult(data, scan.ReferencedKeys, scan.Refusals);
+    }
+
+    // Overridden with null, or the consumer would read the literal token.
+    private static Dictionary<string, string?> NullsForRefusals(ReferenceScan scan)
+    {
+        var data = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, _) in scan.Refusals)
+        {
+            data[key] = null;
         }
 
         return data;
     }
 
-    // A reference that the configuration takes from a provider placed after this one cannot be replaced
-    // here - that provider answers TryGet first, and the consumer would receive the literal secret://
-    // token as its credential. Report it instead: silently handing out an unresolved reference is the
-    // fail-open behaviour this provider exists to prevent.
-    private void ThrowIfShadowed(List<KeyValuePair<string, string>> referencedKeys)
+    // The variable name folds characters, so different names can share one variable, and under a policy such as
+    // KeyBoundSecretReferencePolicy whoever writes the configuration picks the names. No rule based on the names in
+    // the configuration can tell which name a variable was set for, so only the names the host lists are read
+    // from the environment then.
+    private HashSet<string> FindNamesNotReadFromEnvironment(IReadOnlyCollection<SecretReference> references)
     {
-        if (_shadowingProviders.Count == 0)
+        if (!_options.AllowEnvironmentOverride || _policy.Value is UnrestrictedSecretReferencePolicy)
         {
-            return;
+            return [];
         }
 
-        var shadowed = referencedKeys
-            .Where(pair => _shadowingProviders.Any(provider => provider.TryGet(pair.Key, out _)))
-            .Select(pair => pair.Key)
-            .ToList();
-
-        if (shadowed.Count == 0)
+        var excluded = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var reference in references.Where(
+            reference => !_environmentOverrideNames.Value.Contains(SecretTargetName.Build(ns: null, reference.Name))))
         {
-            return;
+            excluded.Add(reference.Name);
+            var variable = BuildEnvironmentVariableName(reference.Name);
+            if (Environment.GetEnvironmentVariable(variable) is not null)
+            {
+                _logger.LogWarning(
+                    "The environment variable '{Variable}' is not used for the secret reference '{Reference}': with a secret reference policy, only the names listed in SecretStoreOptions.EnvironmentOverrideNames are read from the environment; it is read from the store.",
+                    variable,
+                    EscapeControlCharacters(reference.ToString()));
+            }
         }
 
-        throw new InvalidOperationException(
-            $"The secret reference(s) at {string.Join(", ", shadowed.Select(key => $"'{key}'"))} come from a " +
-            "configuration source that was added after secret resolution, so the unresolved reference would " +
-            "win over the resolved value. Add that source before the AddResolvedSecrets call.");
+        return excluded;
     }
 
-    private Dictionary<string, string?> ResolveAll(Dictionary<string, SecretReference>.ValueCollection references)
+    // Names as the store compares them. Two that share a variable are refused, as the variable cannot tell which
+    // of them it was set for; compared OrdinalIgnoreCase, as Windows looks variables up case-insensitively.
+    private HashSet<string> ReadEnvironmentOverrideNames()
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var name in _options.EnvironmentOverrideNames)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                throw new InvalidOperationException(
+                    $"{nameof(SecretStoreOptions.EnvironmentOverrideNames)} cannot contain an empty secret name.");
+            }
+
+            names.Add(SecretTargetName.Build(ns: null, name));
+        }
+
+        var shared = names
+            .GroupBy(BuildEnvironmentVariableName, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Skip(1).Any());
+        if (shared is not null)
+        {
+            throw new InvalidOperationException(
+                $"The names {string.Join(", ", shared.Select(name => $"'{EscapeControlCharacters(name)}'"))} in " +
+                $"{nameof(SecretStoreOptions.EnvironmentOverrideNames)} share the environment variable '{shared.Key}', " +
+                "so it cannot tell which of them it was set for. List only one of them.");
+        }
+
+        return names;
+    }
+
+    private Dictionary<string, string?> ResolveAll(
+        Dictionary<string, SecretReference>.ValueCollection references, HashSet<string> namesNotReadFromEnvironment)
     {
         var timeout = new CancellationTokenSource();
 
@@ -212,7 +397,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         {
             try
             {
-                work.SetResult(ResolveAllAsync(references, timeout.Token).GetAwaiter().GetResult());
+                work.SetResult(ResolveAllAsync(references, namesNotReadFromEnvironment, timeout.Token).GetAwaiter().GetResult());
             }
             catch (Exception e)
             {
@@ -289,20 +474,22 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
     private async Task<Dictionary<string, string?>> ResolveAllAsync(
         Dictionary<string, SecretReference>.ValueCollection references,
+        HashSet<string> namesNotReadFromEnvironment,
         CancellationToken cancellationToken)
     {
         var resolved = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var reference in references)
         {
-            resolved[reference.Name] = await ResolveAsync(reference, cancellationToken).ConfigureAwait(false);
+            resolved[reference.Name] = await ResolveAsync(
+                reference, !namesNotReadFromEnvironment.Contains(reference.Name), cancellationToken).ConfigureAwait(false);
         }
 
         return resolved;
     }
 
-    private async Task<string?> ResolveAsync(SecretReference reference, CancellationToken cancellationToken)
+    private async Task<string?> ResolveAsync(SecretReference reference, bool mayOverride, CancellationToken cancellationToken)
     {
-        if (_options.AllowEnvironmentOverride)
+        if (_options.AllowEnvironmentOverride && mayOverride)
         {
             var variableName = BuildEnvironmentVariableName(reference.Name);
             var overrideValue = Environment.GetEnvironmentVariable(variableName);
@@ -310,7 +497,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             {
                 _logger.LogDebug(
                     "Secret reference '{Reference}' resolved from environment variable '{Variable}' instead of the store.",
-                    reference,
+                    EscapeControlCharacters(reference.ToString()),
                     variableName);
                 return overrideValue;
             }
@@ -329,11 +516,18 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
         return value;
     }
 
-    private ISecretReader BuildStandaloneReader(
+    private ServiceProvider BuildStandaloneServices(
         Action<SecretStoreOptions>? configure,
-        Action<ISecretStoreBuilder>? configureProviders)
+        Action<ISecretStoreBuilder>? configureProviders,
+        ILoggerFactory? loggerFactory)
     {
         var services = new ServiceCollection();
+        if (loggerFactory is not null)
+        {
+            // An instance: the container does not dispose it, the caller owns it.
+            services.AddSingleton(loggerFactory);
+        }
+
         services.AddLogging();
         var storeBuilder = services.AddSecretStore(configure);
         if (configureProviders is null)
@@ -347,6 +541,15 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
         var built = services.BuildServiceProvider();
 
+        // The standalone overload never asks the container for a policy; one registered there would be ignored.
+        if (built.GetService<ISecretReferencePolicy>() is not null)
+        {
+            built.Dispose();
+            throw new InvalidOperationException(
+                $"An {nameof(ISecretReferencePolicy)} registered in configureProviders is not used by AddResolvedSecrets. "
+                + "Pass it as the policy argument instead.");
+        }
+
         // PublicationOnly lets several callers run this factory but keeps one value, and it disposes
         // none of them: without this, every loser's container would leak.
         var kept = Interlocked.CompareExchange(ref _standaloneServices, built, null) ?? built;
@@ -355,7 +558,7 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
             built.Dispose();
         }
 
-        return kept.GetRequiredService<ISecretStore>();
+        return kept;
     }
 
     private string BuildEnvironmentVariableName(string name)
@@ -408,6 +611,16 @@ internal sealed class SecretResolvingConfigurationProvider : ConfigurationProvid
 
         return true;
     }
+
+    private sealed record ReferenceScan(
+        Dictionary<string, SecretReference> References,
+        Dictionary<string, string> ReferencedKeys,
+        List<KeyValuePair<string, SecretReference>> Refusals);
+
+    private sealed record LoadResult(
+        Dictionary<string, string?> Data,
+        Dictionary<string, string> Names,
+        List<KeyValuePair<string, SecretReference>> Refusals);
 
     public void Dispose()
     {
